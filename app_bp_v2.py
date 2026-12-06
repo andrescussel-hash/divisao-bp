@@ -20,19 +20,20 @@ SHEET_CSV_URL = (
     "/export?format=csv&gid=0"
 )
 
-# Parâmetros clínicos de carga e deslocamento
+# Parâmetros clínicos de carga e deslocamento proporcional ao censo do dia
 PESO_PACIENTE_PADRAO = 1.0
 PESO_ADMISSAO_NOVA = 1.5
 PESO_INTERCONSULTA = 1.0
 
-CUSTO_DESLOC_MIRANTE = 1.0       # +1.0 pelo deslocamento entre prédios (Paulista <-> Mirante)
-CUSTO_DESLOC_TROCA_TORRE = 0.5   # +0.5 por torre adicional visitada no Paulista
-CUSTO_DESLOC_TROCA_ANDAR = 0.15  # +0.15 por andar adicional na mesma torre
+# Custos de deslocamento em minutos reais (convertidos dinamicamente para pacientes)
+MINUTOS_MIRANTE = 12.0           # Travessia Paulista <-> Mirante
+MINUTOS_TROCA_TORRE = 6.0        # Cada torre adicional visitada no Paulista
+MINUTOS_TROCA_ANDAR = 2.0        # Cada andar adicional dentro da mesma torre
+JANELA_VISITA_MINUTOS = 150.0    # Referência de turno de evolução (2h30)
 
 MAX_DIF_PACIENTES = 2
 MAX_DIF_ADMISSOES = 2
 
-# Paleta visual em blocos contínuos com coluna lateral mesclada
 CORES_MEDICOS = [
     (0.84, 0.90, 0.96),  # 1: Azul suave
     (0.95, 0.91, 0.82),  # 2: Bege/Dourado suave
@@ -98,7 +99,6 @@ def chave_localizacao(leito: str):
     leito_clean = re.sub(r"[-\s]+", " ", (leito or "").replace("\xa0", " ").strip().upper())
     norm = normalizar_texto(leito_clean)
 
-    # 1º Subsolo / PS / UTI 1S / UTIE -> Torre 5, andar -1
     if (
         leito_clean.startswith("1S")
         or leito_clean.startswith("UTI 1S")
@@ -108,17 +108,14 @@ def chave_localizacao(leito: str):
         num = int(re.sub(r"\D", "", re.sub(r"^(?:UTIE|UTI\s*1S|1S)", "", leito_clean)) or 0)
         return (1, 5, -1, num, 0)
 
-    # UTI 1A -> Torre 1, andar 1
     if leito_clean.startswith("UTI 1A") or leito_clean.startswith("UTI1A"):
         num = int(re.sub(r"\D", "", re.sub(r"^UTI\s*1A", "", leito_clean)) or 0)
         return (1, 1, 1, num, 0)
 
-    # ISOL 01, 02, 03 -> Leitos da UTI no 1600 (Torre 1, 6º andar)
     if leito_clean.startswith("ISOL"):
         num = int(re.sub(r"\D", "", leito_clean) or 0)
         return (1, 1, 6, 50 + num, 0)
 
-    # PREXA / Hemodinâmica / 2º Subsolo -> Torre 4, andar -2
     if (
         "PREXA" in leito_clean
         or leito_clean.startswith("2S")
@@ -127,14 +124,12 @@ def chave_localizacao(leito: str):
         num = int(re.sub(r"\D", "", re.sub(r"^2S", "", leito_clean)) or 0)
         return (1, 4, -2, num, 0)
 
-    # UIH -> Paulista, Torre 5, térreo
     if leito_clean.startswith("UIH"):
         nums = re.findall(r"\d+", leito_clean)
         unidade = int(nums[0]) if len(nums) >= 1 else 1
         leito_num = int(nums[1]) if len(nums) >= 2 else 0
         return (1, 5, 0, 100 * unidade + leito_num, 0)
 
-    # Leitos padrão 1000..7999
     m = re.match(r"^(\d)(\d)(\d{2})(?:[-\s]+(\d+))?$", leito_clean)
     if m:
         torre = int(m.group(1))
@@ -294,15 +289,19 @@ def interpretar_texto_livre_pacientes(linhas, prefixo_strip_regex=None, etiqueta
     return resultado
 
 
-def calcular_custo_deslocamento_grupo(lista_loc_keys):
+def calcular_custo_deslocamento_grupo(lista_loc_keys, media_pacs_dia=8.0):
+    """
+    Calcula o deslocamento em minutos reais e converte proporcionalmente
+    ao tempo disponível por paciente no censo do dia.
+    """
     validas = [lk for lk in lista_loc_keys if lk[0] in (1, 2)]
     if not validas:
         return 0.0
 
-    custo = 0.0
+    minutos = 0.0
     predios = {lk[0] for lk in validas}
     if 2 in predios:
-        custo += CUSTO_DESLOC_MIRANTE
+        minutos += MINUTOS_MIRANTE
 
     torres_reais_paulista = {lk[1] for lk in validas if lk[0] == 1 and lk[1] != 4}
     tem_torre_4_subsolo = any(lk[0] == 1 and lk[1] == 4 for lk in validas)
@@ -313,20 +312,25 @@ def calcular_custo_deslocamento_grupo(lista_loc_keys):
         torres_efetivas = len(torres_reais_paulista)
 
     if torres_efetivas > 1:
-        custo += (torres_efetivas - 1) * CUSTO_DESLOC_TROCA_TORRE
+        minutos += (torres_efetivas - 1) * MINUTOS_TROCA_TORRE
 
     andares_reais = {(lk[0], lk[1], lk[2]) for lk in validas if lk[2] >= -2}
     if andares_reais:
         num_eixos = len({(lk[0], lk[1]) for lk in andares_reais})
         andares_extras = max(0, len(andares_reais) - num_eixos)
-        custo += andares_extras * CUSTO_DESLOC_TROCA_ANDAR
+        minutos += andares_extras * MINUTOS_TROCA_ANDAR
 
-    return round(custo, 2)
+    media_segura = max(4.0, min(16.0, float(media_pacs_dia)))
+    minutos_por_paciente = JANELA_VISITA_MINUTOS / media_segura
+    return round(minutos / minutos_por_paciente, 2)
 
 
-def calcular_carga_total_medico(grupo_pacientes):
+def calcular_carga_total_medico(grupo_pacientes, media_pacs_dia=8.0):
     peso_pacs = sum(p["peso"] for p in grupo_pacientes)
-    custo_desloc = calcular_custo_deslocamento_grupo([p["loc_key"] for p in grupo_pacientes])
+    custo_desloc = calcular_custo_deslocamento_grupo(
+        [p["loc_key"] for p in grupo_pacientes],
+        media_pacs_dia=media_pacs_dia,
+    )
     return peso_pacs + custo_desloc
 
 
@@ -541,7 +545,7 @@ def particionar_blocos_continuos_dp(
     peso_extra_global=0.0,
     qtd_extra_global=0,
 ):
-    """Particiona em blocos contínuos por leito, mantendo tamanhos e cargas equilibrados."""
+    """Particiona em blocos contínuos por leito, com deslocamento proporcional ao censo."""
     n = len(itens_livres)
     if n == 0:
         return [[] for _ in range(k)]
@@ -554,9 +558,11 @@ def particionar_blocos_continuos_dp(
     peso_fixo_total = sum(sum(p["peso"] for p in g) for g in fixos_por_medico)
     qtd_fixa_total = sum(len(g) for g in fixos_por_medico)
 
-    custo_desloc_estimado = (k - 1) * 0.35 + (CUSTO_DESLOC_MIRANTE if any(x["loc_key"][0] == 2 for x in itens_livres) else 0.0)
-    carga_ideal = (prefixo_peso[n] + peso_fixo_total + peso_extra_global + custo_desloc_estimado) / k
     qtd_media = (n + qtd_fixa_total + qtd_extra_global) / k
+    min_por_pac = JANELA_VISITA_MINUTOS / max(4.0, min(16.0, qtd_media))
+    desloc_mirante_est = (MINUTOS_MIRANTE / min_por_pac) if any(x["loc_key"][0] == 2 for x in itens_livres) else 0.0
+    custo_desloc_estimado = (k - 1) * (4.0 / min_por_pac) + desloc_mirante_est
+    carga_ideal = (prefixo_peso[n] + peso_fixo_total + peso_extra_global + custo_desloc_estimado) / k
 
     dp = [[float("inf")] * (n + 1) for _ in range(k + 1)]
     corte = [[0] * (n + 1) for _ in range(k + 1)]
@@ -581,7 +587,7 @@ def particionar_blocos_continuos_dp(
                 qtd_pacs_med = qtd_fixa_med + (i - p)
 
                 locs_bloco = locs_fixas_med + [x["loc_key"] for x in bloco]
-                custo_desloc = calcular_custo_deslocamento_grupo(locs_bloco)
+                custo_desloc = calcular_custo_deslocamento_grupo(locs_bloco, media_pacs_dia=qtd_media)
                 carga_total_med = peso_fixo_med + soma_pacientes + custo_desloc
 
                 penalidade_corte_andar = 0.0
@@ -616,13 +622,7 @@ def particionar_blocos_continuos_dp(
     return grupos
 
 
-def escolher_medico_admissao(item, grupos_finais):
-    """
-    Aloca uma admissão nova respeitando:
-      - O número com Mirante não recebe admissões (se houver alternativa)
-      - Diferença máxima de admissões <= 2 e pacientes <= 2
-      - Preferência por quem tem menos admissões e menor carga
-    """
+def escolher_medico_admissao(item, grupos_finais, media_pacs_dia=8.0):
     if item.get("medico_fixo") is not None:
         return item["medico_fixo"] - 1
 
@@ -652,7 +652,7 @@ def escolher_medico_admissao(item, grupos_finais):
 
     def score(i):
         return (
-            round(calcular_carga_total_medico(grupos_finais[i]), 2),
+            round(calcular_carga_total_medico(grupos_finais[i], media_pacs_dia=media_pacs_dia), 2),
             len(grupos_finais[i]),
         )
 
@@ -675,7 +675,7 @@ def escolher_medico_admissao(item, grupos_finais):
     return min(candidatos, key=score)
 
 
-def resolver_grupos_juntos(grupos_juntos, grupos_finais):
+def resolver_grupos_juntos(grupos_juntos, grupos_finais, media_pacs_dia=8.0):
     for grupo in grupos_juntos:
         ativos = [it for it in grupo if not it.get("excluido")]
         if len(ativos) < 2:
@@ -695,7 +695,10 @@ def resolver_grupos_juntos(grupos_juntos, grupos_finais):
                 if med_escolhido is not None:
                     break
         if med_escolhido is None:
-            med_escolhido = min(range(len(grupos_finais)), key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+            med_escolhido = min(
+                range(len(grupos_finais)),
+                key=lambda i: calcular_carga_total_medico(grupos_finais[i], media_pacs_dia=media_pacs_dia),
+            )
 
         for it in ativos:
             for g in grupos_finais:
@@ -706,13 +709,13 @@ def resolver_grupos_juntos(grupos_juntos, grupos_finais):
             it["medico_fixo"] = med_escolhido + 1
 
 
-def rebalancear_fronteiras_finais(grupos_finais):
+def rebalancear_fronteiras_finais(grupos_finais, media_pacs_dia=8.0):
     k = len(grupos_finais)
     if k < 2:
         return
 
     def objetivo_global():
-        cargas = [calcular_carga_total_medico(g) for g in grupos_finais]
+        cargas = [calcular_carga_total_medico(g, media_pacs_dia=media_pacs_dia) for g in grupos_finais]
         media = sum(cargas) / k
         variancia = sum((c - media) ** 2 for c in cargas)
         amplitude = max(cargas) - min(cargas)
@@ -864,7 +867,9 @@ def extrair_dados_pdf(doc):
     for linha in linhas_agrupadas:
         ws = sorted(linha["palavras"], key=lambda w: w[0])
         nome = " ".join(w[4] for w in ws if w[0] < 192)
-        atendimento = " ".join(w[4] for w in ws if 192 <= w[0] < 430)
+        atendimento_raw = " ".join(w[4] for w in ws if 192 <= w[0] < 430)
+        m_num_atend = re.search(r"\b(\d{6,})\b", atendimento_raw)
+        atendimento = m_num_atend.group(1) if m_num_atend else atendimento_raw.strip()
         bloco_dir = " ".join(w[4] for w in ws if w[0] >= 430)
 
         if not nome or not bloco_dir:
@@ -979,6 +984,7 @@ def processar_divisao(
     avisos_fixos, grupos_juntos = aplicar_peculiaridades_globais(todos_itens, peculiaridades, num_medicos)
 
     ativos = [it for it in todos_itens if not it.get("excluido")]
+    media_pacs_dia = len(ativos) / max(1, num_medicos)
 
     fixos_por_medico = [[] for _ in range(num_medicos)]
     base_continua_livre = []
@@ -1017,12 +1023,12 @@ def processar_divisao(
 
     admissoes_livres.sort(key=lambda x: x["loc_key"])
     for adm in admissoes_livres:
-        idx_med = escolher_medico_admissao(adm, grupos_finais)
+        idx_med = escolher_medico_admissao(adm, grupos_finais, media_pacs_dia=media_pacs_dia)
         adm["medico"] = idx_med + 1
         grupos_finais[idx_med].append(adm)
 
-    resolver_grupos_juntos(grupos_juntos, grupos_finais)
-    rebalancear_fronteiras_finais(grupos_finais)
+    resolver_grupos_juntos(grupos_juntos, grupos_finais, media_pacs_dia=media_pacs_dia)
+    rebalancear_fronteiras_finais(grupos_finais, media_pacs_dia=media_pacs_dia)
 
     for idx_m in range(num_medicos):
         grupos_finais[idx_m].sort(key=lambda x: (x["loc_key"], normalizar_texto(x["nome"])))
@@ -1176,8 +1182,8 @@ def processar_divisao(
 
     tabela_cargas = []
     for i in range(num_medicos):
-        c_total = calcular_carga_total_medico(grupos_finais[i])
-        c_desloc = calcular_custo_deslocamento_grupo([p["loc_key"] for p in grupos_finais[i]])
+        c_total = calcular_carga_total_medico(grupos_finais[i], media_pacs_dia=media_pacs_dia)
+        c_desloc = calcular_custo_deslocamento_grupo([p["loc_key"] for p in grupos_finais[i]], media_pacs_dia=media_pacs_dia)
         qtd_adm = contar_admissoes_grupo(grupos_finais[i])
         qtd_ic = sum(1 for p in grupos_finais[i] if p.get("etiqueta") == "interconsulta")
         qtd_conv = sum(1 for p in grupos_finais[i] if p.get("etiqueta") == "convênio")
