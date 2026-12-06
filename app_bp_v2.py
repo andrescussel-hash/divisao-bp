@@ -1,16 +1,26 @@
+import csv
+import io
 import re
 import unicodedata
+import urllib.request
 from datetime import datetime
 import fitz  # PyMuPDF
 import streamlit as st
 
 st.set_page_config(
-    page_title="Divisão BP v2.0 - Internados",
+    page_title="Divisão BP - Cardiologia (v2.0)",
     page_icon="🏥",
     layout="centered",
 )
 
-# Parâmetros clínicos de carga e deslocamento (v2.0)
+# Planilha oficial: Interconsultas Cardiologia BP (aba Interconsultas)
+SHEET_CSV_URL = (
+    "https://docs.google.com/spreadsheets/d/"
+    "1lCNN8u8WfI45PQ9u6Ij8r_rWYGJN4qEP73OxzH0DaWg"
+    "/export?format=csv&gid=0"
+)
+
+# Parâmetros clínicos de carga e deslocamento
 PESO_PACIENTE_PADRAO = 1.0
 PESO_ADMISSAO_NOVA = 1.5
 PESO_INTERCONSULTA = 1.0
@@ -19,63 +29,73 @@ CUSTO_DESLOC_MIRANTE = 1.0       # +1.0 pelo deslocamento entre prédios (Paulis
 CUSTO_DESLOC_TROCA_TORRE = 0.5   # +0.5 por torre adicional visitada no Paulista
 CUSTO_DESLOC_TROCA_ANDAR = 0.15  # +0.15 por andar adicional na mesma torre
 
+MAX_DIF_PACIENTES = 2
+MAX_DIF_ADMISSOES = 2
+
+# Paleta visual em blocos contínuos com coluna lateral mesclada
 CORES_MEDICOS = [
-    (0.78, 0.89, 0.99),  # M1: Azul
-    (0.99, 0.89, 0.72),  # M2: Laranja
-    (0.97, 0.95, 0.68),  # M3: Amarelo
-    (0.78, 0.94, 0.80),  # M4: Verde
-    (0.89, 0.82, 0.97),  # M5: Lilás
-    (0.98, 0.81, 0.78),  # M6: Salmão
-    (0.74, 0.92, 0.91),  # M7: Turquesa
-    (0.91, 0.87, 0.80),  # M8: Areia
+    (0.84, 0.90, 0.96),  # 1: Azul suave
+    (0.95, 0.91, 0.82),  # 2: Bege/Dourado suave
+    (0.95, 0.87, 0.82),  # 3: Pêssego suave
+    (0.85, 0.93, 0.88),  # 4: Verde menta suave
+    (0.89, 0.86, 0.95),  # 5: Lavanda suave
+    (0.96, 0.86, 0.88),  # 6: Rosé suave
+    (0.83, 0.93, 0.93),  # 7: Água suave
+    (0.92, 0.90, 0.85),  # 8: Areia suave
 ]
 
 
 def normalizar_texto(txt: str) -> str:
-    txt = txt.replace("\xa0", " ")
+    txt = (txt or "").replace("\xa0", " ").replace("\t", " ")
     nfkd = unicodedata.normalize("NFKD", txt)
     return "".join(c for c in nfkd if not unicodedata.combining(c)).lower().strip()
 
 
+def formatar_leito_exibicao(leito_raw: str) -> str:
+    s = re.sub(r"[-\s]+", " ", (leito_raw or "").replace("\xa0", " ").strip().upper())
+    m_full = re.match(r"^([1-7]\d{3})\s+(\d{1,2})$", s)
+    if m_full:
+        return f"{m_full.group(1)} {int(m_full.group(2)):02d}"
+    m_quarto = re.match(r"^([1-7]\d{3})$", s)
+    if m_quarto:
+        return f"{m_quarto.group(1)} 01"
+    return s
+
+
 def extrair_leito_texto(texto: str):
-    texto_clean = texto.replace("\xa0", " ")
+    texto_clean = texto.replace("\xa0", " ").replace("\t", " ")
     norm = normalizar_texto(texto_clean)
 
-    # 1. Padrões explícitos de leito/setor especial (inclui UTIE, UTI 1S, 1S, PREXA, 2S, UIH)
     m_esp = re.search(
-        r"\b(PREXA\s*\d*|UTIE\s*\d*|UTI\s*1S\s*\d*|1S\s*\d+|2S\s*\d+|UIH\d*\s*\d+)\b",
+        r"\b(PREXA[-\s]*\d*|UTI\s*1A[-\s]*\d*|UTIE[-\s]*\d*|UTI\s*1S[-\s]*\d*|1S[-\s]*\d+|2S[-\s]*\d+|UIH\d*[-\s]*\d+|ISOL[-\s]*\d+)\b",
         texto_clean,
         re.IGNORECASE,
     )
     if m_esp:
-        return re.sub(r"\s+", " ", m_esp.group(1).upper()).strip()
+        return re.sub(r"[-\s]+", " ", m_esp.group(1).upper()).strip()
 
-    # 2. Hemodinâmica ou 2º subsolo -> mesmo eixo de PREXA (Torre 4, 2º subsolo)
     if re.search(r"\b(hemo|hemodinamica)\b", norm) or re.search(r"\b2\s*[ºo°]?\s*subsolo\b", norm):
         return "HEMO 2S"
 
-    # 3. 1º subsolo -> Torre 5 / PS / UTIE
-    if re.search(r"\b1\s*[ºo°]?\s*subsolo\b", norm):
-        return "1S"
+    if re.search(r"\b1\s*[ºo°]?\s*subsolo\b", norm) or re.search(r"\b(?:ps|pronto[\s-]*socorro)\b", norm):
+        return "1S (PS)"
 
-    # 4. Subsolo genérico -> 2º subsolo (Torre 4)
     if re.search(r"\bsubsolo\b", norm):
         return "2S"
 
-    # 5. Leito numérico padrão (4 dígitos + opcional leito)
     sem_atend = re.sub(r"\d{5,}", " ", texto_clean)
     sem_torre_txt = re.sub(r"\btorre\s*[1-7]\b", " ", sem_atend, flags=re.IGNORECASE)
     m_leito = re.search(r"\b([1-7]\d{3})(?:[-\s]+(\d{1,2}))?\b", sem_torre_txt)
     if m_leito:
         quarto = m_leito.group(1)
         leito = m_leito.group(2) or "01"
-        return f"{quarto} {leito}"
+        return f"{quarto} {int(leito):02d}"
 
     return None
 
 
 def chave_localizacao(leito: str):
-    leito_clean = leito.replace("\xa0", " ").strip().upper()
+    leito_clean = re.sub(r"[-\s]+", " ", (leito or "").replace("\xa0", " ").strip().upper())
     norm = normalizar_texto(leito_clean)
 
     # 1º Subsolo / PS / UTI 1S / UTIE -> Torre 5, andar -1
@@ -88,7 +108,17 @@ def chave_localizacao(leito: str):
         num = int(re.sub(r"\D", "", re.sub(r"^(?:UTIE|UTI\s*1S|1S)", "", leito_clean)) or 0)
         return (1, 5, -1, num, 0)
 
-    # PREXA / Hemodinâmica / 2º Subsolo -> Torre 4, andar -2 (entre Torres 3 e 5)
+    # UTI 1A -> Torre 1, andar 1
+    if leito_clean.startswith("UTI 1A") or leito_clean.startswith("UTI1A"):
+        num = int(re.sub(r"\D", "", re.sub(r"^UTI\s*1A", "", leito_clean)) or 0)
+        return (1, 1, 1, num, 0)
+
+    # ISOL 01, 02, 03 -> Leitos da UTI no 1600 (Torre 1, 6º andar)
+    if leito_clean.startswith("ISOL"):
+        num = int(re.sub(r"\D", "", leito_clean) or 0)
+        return (1, 1, 6, 50 + num, 0)
+
+    # PREXA / Hemodinâmica / 2º Subsolo -> Torre 4, andar -2
     if (
         "PREXA" in leito_clean
         or leito_clean.startswith("2S")
@@ -97,12 +127,12 @@ def chave_localizacao(leito: str):
         num = int(re.sub(r"\D", "", re.sub(r"^2S", "", leito_clean)) or 0)
         return (1, 4, -2, num, 0)
 
-    # UIH (Unidade de Internação Hospitalar) -> Paulista, Torre 5, térreo
+    # UIH -> Paulista, Torre 5, térreo
     if leito_clean.startswith("UIH"):
         nums = re.findall(r"\d+", leito_clean)
         unidade = int(nums[0]) if len(nums) >= 1 else 1
         leito_num = int(nums[1]) if len(nums) >= 2 else 0
-        return (1, 5, 0, unidade * 100 + leito_num, 0)
+        return (1, 5, 0, 100 * unidade + leito_num, 0)
 
     # Leitos padrão 1000..7999
     m = re.match(r"^(\d)(\d)(\d{2})(?:[-\s]+(\d+))?$", leito_clean)
@@ -117,13 +147,90 @@ def chave_localizacao(leito: str):
     return (99, 99, 99, 99, 99)
 
 
-def interpretar_texto_livre_pacientes(linhas, prefixo_strip_regex=None):
+@st.cache_data(ttl=45)
+def carregar_planilha_drive_csv():
+    """Lê a planilha 'Interconsultas Cardiologia BP' diretamente do Google Drive."""
+    req = urllib.request.Request(SHEET_CSV_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        conteudo = resp.read().decode("utf-8-sig")
+
+    leitor = csv.reader(io.StringIO(conteudo))
+    linhas = list(leitor)
+
+    idx_cab = None
+    for idx, row in enumerate(linhas):
+        row_norm = [normalizar_texto(c) for c in row]
+        if "leito" in row_norm and "nome" in row_norm and "ativo" in row_norm:
+            idx_cab = idx
+            break
+
+    if idx_cab is None:
+        return [], "Cabeçalho (Leito, Nome, Ativo) não localizado na planilha."
+
+    headers = [normalizar_texto(h) for h in linhas[idx_cab]]
+
+    def col_idx(alvo):
+        for i, h in enumerate(headers):
+            if h == alvo:
+                return i
+        return -1
+
+    i_leito = col_idx("leito")
+    i_nome = col_idx("nome")
+    i_na = col_idx("na")
+    i_ativo = col_idx("ativo")
+    i_tipo = col_idx("tipo")
+    i_pedido = col_idx("data do pedido")
+
+    ativos_drive = []
+    for row in linhas[idx_cab + 1 :]:
+        if len(row) <= max(i_leito, i_nome, i_ativo):
+            continue
+        ativo_val = normalizar_texto(row[i_ativo])
+        if ativo_val != "sim":
+            continue
+
+        nome = row[i_nome].strip()
+        leito_raw = row[i_leito].strip()
+        if not nome or not leito_raw:
+            continue
+
+        na_val = row[i_na].strip() if i_na >= 0 and len(row) > i_na else ""
+        tipo_raw = row[i_tipo].strip() if i_tipo >= 0 and len(row) > i_tipo else ""
+        data_ped = row[i_pedido].strip() if i_pedido >= 0 and len(row) > i_pedido else ""
+
+        tipo_norm = normalizar_texto(tipo_raw)
+        if "convenio" in tipo_norm or "propria" in tipo_norm:
+            etiqueta = "convênio"
+            origem = "CONV"
+        else:
+            etiqueta = "interconsulta"
+            origem = "IC"
+
+        leito_fmt = formatar_leito_exibicao(leito_raw)
+        ativos_drive.append({
+            "origem": origem,
+            "etiqueta": etiqueta,
+            "nome": nome,
+            "atendimento": na_val,
+            "admissao": data_ped,
+            "leito": leito_fmt,
+            "loc_key": chave_localizacao(leito_fmt),
+            "peso": PESO_INTERCONSULTA,
+            "novo": False,
+            "medico_fixo": None,
+            "excluido": False,
+        })
+
+    return ativos_drive, None
+
+
+def interpretar_texto_livre_pacientes(linhas, prefixo_strip_regex=None, etiqueta_padrao="interconsulta"):
     torre_contexto = None
-    contador_sem_leito_por_torre = {}
     resultado = []
 
     for linha in linhas:
-        limpa = re.sub(r"[\U00010000-\U0010ffff\u200d\ufe0f\u20e3]", "", linha).replace("\xa0", " ").strip()
+        limpa = re.sub(r"[\U00010000-\U0010ffff\u200d\ufe0f\u20e3]", "", linha).replace("\xa0", " ").replace("\t", " ").strip()
         if prefixo_strip_regex:
             limpa = re.sub(prefixo_strip_regex, "", limpa, flags=re.IGNORECASE).strip()
         norm = normalizar_texto(limpa)
@@ -148,48 +255,40 @@ def interpretar_texto_livre_pacientes(linhas, prefixo_strip_regex=None):
             torre_linha = int(m_pref.group(1))
 
         leito_detectado = extrair_leito_texto(limpa)
+        m_na = re.search(r"\b(\d{6,})\b", limpa)
+        na_detectado = m_na.group(1) if m_na else ""
+
+        nome_limpo = re.sub(r"\b\d{6,}\b", " ", limpa)
+        if leito_detectado:
+            nome_limpo = re.sub(re.escape(leito_detectado).replace(r"\ ", r"[-\s]+"), " ", nome_limpo, flags=re.IGNORECASE)
+        nome_limpo = re.sub(r"\[?\b(?:mirante|torre\s*[1-7])\b\]?", " ", nome_limpo, flags=re.IGNORECASE)
+        nome_limpo = re.sub(r"\s+", " ", nome_limpo).strip(" .:-–—>")
+        if not nome_limpo:
+            nome_limpo = limpa
+
         if leito_detectado:
             loc_key = chave_localizacao(leito_detectado)
-            if loc_key[1] == 4:
-                torre_linha = 4
-                descricao_loc = f"{leito_detectado} (Torre 4, 2º Subsolo - PREXA/Hemo)"
-            elif loc_key[1] == 5 and loc_key[2] == -1:
-                torre_linha = 5
-                descricao_loc = f"{leito_detectado} (Torre 5, 1º Subsolo - PS/UTIE)"
-            elif loc_key[0] in (1, 2):
-                torre_linha = loc_key[1]
-                predio_lbl = "Mirante" if loc_key[0] == 2 else f"Torre {loc_key[1]}"
-                descricao_loc = f"Leito {leito_detectado} ({predio_lbl}, {loc_key[2]}º andar)"
-            else:
-                descricao_loc = f"Leito {leito_detectado}"
+            descricao_loc = f"Leito {leito_detectado}"
         elif torre_linha == 4:
             loc_key = (1, 4, -2, 0, 0)
-            descricao_loc = "Torre 4 (2º Subsolo - PREXA/Hemo)"
+            leito_detectado = "2S"
+            descricao_loc = "Torre 4 (2º Subsolo)"
         elif torre_linha:
             predio = 2 if torre_linha in (6, 7) else 1
-            idx_andar = contador_sem_leito_por_torre.get(torre_linha, 0) + 1
-            contador_sem_leito_por_torre[torre_linha] = idx_andar
-            loc_key = (predio, int(torre_linha), -10 - idx_andar, 50, 1)
-            predio_lbl = "Mirante" if predio == 2 else f"Torre {torre_linha}"
-            descricao_loc = f"Apenas {predio_lbl} (sem leito)"
+            loc_key = (predio, int(torre_linha), 0, 50, 1)
+            leito_detectado = "Mirante" if predio == 2 else f"T{torre_linha}"
+            descricao_loc = "Mirante" if predio == 2 else f"Torre {torre_linha}"
         else:
             loc_key = (99, 99, 99, 99, 99)
             descricao_loc = "Sem localização informada"
 
-        texto_exibicao = re.sub(r"\s+", " ", limpa).strip()
-        if torre_linha in (6, 7) and "mirante" not in norm:
-            texto_exibicao = f"[Mirante] {texto_exibicao}"
-        elif torre_linha == 4 and not re.search(r"\b(prexa|hemo|hemodinamica|subsolo|2s|torre\s*4)\b", norm):
-            texto_exibicao = f"[Torre 4 / Subsolo] {texto_exibicao}"
-        elif torre_linha and torre_linha != 4 and "torre" not in norm and not leito_detectado:
-            texto_exibicao = f"[Torre {torre_linha}] {texto_exibicao}"
-
         resultado.append({
-            "texto": texto_exibicao,
-            "torre": torre_linha,
+            "nome": nome_limpo,
+            "atendimento": na_detectado,
             "leito": leito_detectado or "",
             "loc_key": loc_key,
             "descricao_loc": descricao_loc,
+            "etiqueta": etiqueta_padrao,
         })
 
     return resultado
@@ -208,7 +307,6 @@ def calcular_custo_deslocamento_grupo(lista_loc_keys):
     torres_reais_paulista = {lk[1] for lk in validas if lk[0] == 1 and lk[1] != 4}
     tem_torre_4_subsolo = any(lk[0] == 1 and lk[1] == 4 for lk in validas)
 
-    # Torre 4 (2º subsolo: PREXA/Hemo) fica entre Torres 3 e 5 (sem troca extra se já estiver em 3 ou 5)
     if tem_torre_4_subsolo and not (3 in torres_reais_paulista or 5 in torres_reais_paulista):
         torres_efetivas = len(torres_reais_paulista) + 1
     else:
@@ -232,74 +330,218 @@ def calcular_carga_total_medico(grupo_pacientes):
     return peso_pacs + custo_desloc
 
 
+def contar_admissoes_grupo(grupo_pacientes):
+    return sum(1 for p in grupo_pacientes if p.get("novo") or p.get("origem") == "ADM")
+
+
+def leito_compacto_prefixo(leito_norm: str, prefixos: tuple) -> bool:
+    return any(leito_norm.startswith(p) for p in prefixos)
+
+
+def _casar_setor_ou_localizacao(termo_norm: str, item: dict) -> bool:
+    lk = item["loc_key"]
+    leito_norm = normalizar_texto(item.get("leito", "")).replace(" ", "")
+    termo_compacto = termo_norm.replace(" ", "").replace("-", "")
+
+    if termo_norm in ("mirante", "torre 6", "torre 7", "t6", "t7") or termo_compacto in ("torre6", "torre7"):
+        return lk[0] == 2 or item.get("torre") in (6, 7)
+
+    if termo_norm in ("prexa", "hemo", "hemodinamica", "torre 4", "t4", "2s", "2 subsolo", "2o subsolo", "subsolo") or termo_compacto in ("torre4", "2osubsolo", "2subsolo"):
+        return lk[0] == 1 and lk[1] == 4
+
+    if termo_norm in ("utie", "uti 1s", "uti1s", "1s", "1 subsolo", "1o subsolo", "ps") or termo_compacto in ("uti1s", "1osubsolo", "1subsolo"):
+        return (lk[0] == 1 and lk[1] == 5 and lk[2] == -1) or leito_compacto_prefixo(leito_norm, ("utie", "uti1s", "1s"))
+
+    if termo_compacto in ("uti1a",):
+        return leito_norm.startswith("uti1a")
+
+    if termo_compacto in ("isol", "uti1600"):
+        return leito_norm.startswith("isol")
+
+    if termo_compacto in ("uih",):
+        return leito_norm.startswith("uih")
+
+    m_torre = re.fullmatch(r"(?:torre|t)\s*([1-7])", termo_norm)
+    if m_torre:
+        t_num = int(m_torre.group(1))
+        if t_num in (6, 7):
+            return lk[0] == 2 or item.get("torre") in (6, 7)
+        return (lk[0] == 1 and lk[1] == t_num) or item.get("torre") == t_num
+
+    if re.fullmatch(r"[1-7]\d00", termo_compacto):
+        torre_alvo = int(termo_compacto[0])
+        andar_alvo = int(termo_compacto[1])
+        predio_alvo = 2 if torre_alvo in (6, 7) else 1
+        return lk[:3] == (predio_alvo, torre_alvo, andar_alvo)
+
+    return False
+
+
+def _analisar_componente_peculiaridade(termo: str):
+    termo_clean = re.sub(r"\s+", " ", termo.replace("\t", " ")).strip(" .:-–—>")
+    if not termo_clean:
+        return None, None, ""
+
+    m_na = re.search(r"\b(\d{6,})\b", termo_clean)
+    na_detectado = m_na.group(1) if m_na else None
+    sem_na = re.sub(r"\b\d{6,}\b", " ", termo_clean).strip(" .:-–—>")
+    sem_na = re.sub(r"\s+", " ", sem_na)
+
+    leito_detectado = None
+    nome_parte = sem_na
+
+    m_leito_ini = re.match(
+        r"^((?:PREXA|UTI\s*1A|UTIE|UTI\s*1S|1S|2S|UIH\d*|ISOL)[-\s]*\d+|[1-7]\d{3}(?:[-\s]+\d{1,2})?)\b(?:[\s\-:]+(.*))?$",
+        sem_na,
+        re.IGNORECASE,
+    )
+    if m_leito_ini:
+        leito_detectado = re.sub(r"[-\s]+", " ", m_leito_ini.group(1)).strip()
+        nome_parte = (m_leito_ini.group(2) or "").strip(" .:-–—>")
+    else:
+        m_leito_fim = re.match(
+            r"^(.+?)[\s\-:]+((?:PREXA|UTI\s*1A|UTIE|UTI\s*1S|1S|2S|UIH\d*|ISOL)[-\s]*\d+|[1-7]\d{3}(?:[-\s]+\d{1,2})?)$",
+            sem_na,
+            re.IGNORECASE,
+        )
+        if m_leito_fim:
+            nome_parte = m_leito_fim.group(1).strip(" .:-–—>")
+            leito_detectado = re.sub(r"[-\s]+", " ", m_leito_fim.group(2)).strip()
+
+    return na_detectado, leito_detectado, nome_parte
+
+
+def _casar_leito_item(leito_busca: str, item: dict) -> bool:
+    leito_norm = normalizar_texto(item.get("leito", "")).replace(" ", "")
+    nome_norm_compacto = normalizar_texto(item["nome"]).replace(" ", "").replace("-", "")
+    busca_compacta = normalizar_texto(leito_busca).replace(" ", "").replace("-", "")
+    if not busca_compacta:
+        return False
+    return (busca_compacta in leito_norm) or (busca_compacta in nome_norm_compacto)
+
+
 def aplicar_peculiaridades_globais(todos_itens, peculiaridades, num_medicos):
-    """Aplica fixação em M_x ou exclusão sobre TODOS os itens (PDF + Interconsultas + Admissões extras)."""
     avisos = []
+    grupos_juntos = []
+
+    modo_contexto = None
+    med_contexto = None
+    grupo_juntos_atual = None
+
     for linha in peculiaridades:
         norm_linha = normalizar_texto(linha)
-        eh_exclusao = bool(re.search(r"\b(excluir|exclui|tirar|tira|remover|remove|alta|obito|ignorar|retirar)\b", norm_linha))
+
+        eh_exclusao_linha = bool(re.search(r"\b(excluir|exclui|exclua|tirar|tira|tire|remover|remove|remova|alta|obito|ignorar|ignore|retirar|retire)\b", norm_linha))
+        eh_juntos_linha = bool(re.search(r"\b(mesmo\s+medico|mesma\s+equipe|juntos|juntar|agrupar)\b", norm_linha))
         m_med = re.search(r"\b(?:m|med|medico|médico)\s*(\d+)\b", linha, re.IGNORECASE)
 
-        if not eh_exclusao and not m_med:
+        if eh_juntos_linha and not m_med:
+            modo_contexto = "JUNTOS"
+            med_contexto = None
+            grupo_juntos_atual = []
+            grupos_juntos.append(grupo_juntos_atual)
+        elif eh_exclusao_linha:
+            modo_contexto = "EXCLUIR"
+            med_contexto = None
+            grupo_juntos_atual = None
+        elif m_med:
+            med_num = int(m_med.group(1))
+            if med_num < 1 or med_num > num_medicos:
+                avisos.append(f"Médico {med_num} fora do intervalo (1 a {num_medicos}) em: '{linha}'")
+                continue
+            modo_contexto = "FIXAR"
+            med_contexto = med_num
+            grupo_juntos_atual = None
+
+        if not modo_contexto:
             avisos.append(f"Não identifiquei qual médico ou ação na regra: '{linha}'")
             continue
 
-        med_num = None
-        if not eh_exclusao:
-            med_num = int(m_med.group(1))
-            if med_num < 1 or med_num > num_medicos:
-                avisos.append(f"Médico M{med_num} fora do intervalo (1 a {num_medicos}) em: '{linha}'")
-                continue
-
         resto = re.sub(r"\b(?:m|med|medico|médico)\s*\d+\b", " ", linha, flags=re.IGNORECASE)
         resto = re.sub(
-            r"\b(?:excluir|exclui|tirar|tira|remover|remove|alta|óbito|obito|ignorar|retirar|deixar|colocar|ficar|com|para|o|a|os|as|paciente|pacientes|leito|leitos|pq|porque|ele|ela|quer|ver|esse|essa|esses|essas|da|do|lista|ic|interconsulta|admissao|admissão)\b",
+            r"\b(?:excluir|exclui|exclua|tirar|tira|tire|remover|remove|remova|alta|óbito|obito|ignorar|ignore|retirar|retire|deixar|colocar|ficar|manter|juntos|juntar|agrupar|mesmo|mesma|equipe|com|para|no|na|nos|nas|o|a|os|as|paciente|pacientes|leito|leitos|localizacao|localização|setor|pq|porque|ele|ela|quer|ver|esse|essa|esses|essas|em|lista|ic|interconsulta|admissao|admissão|na)\b",
             " ",
             resto,
             flags=re.IGNORECASE,
         )
-        termos = [t.strip(" .:-–—>") for t in re.split(r"[,;/]|\s+e\s+", resto) if t.strip(" .:-–—>")]
+        termos_brutos = [t.strip(" .:-–—>") for t in re.split(r"[,;/]|\s+e\s+", resto) if t.strip(" .:-–—>")]
 
-        for termo in termos:
-            termo_norm = normalizar_texto(termo)
-            if len(termo_norm) < 3:
-                continue
+        if not termos_brutos:
+            continue
+
+        eh_exclusao = (modo_contexto == "EXCLUIR")
+        eh_juntos = (modo_contexto == "JUNTOS")
+        med_num = med_contexto
+
+        for termo_bruto in termos_brutos:
+            na_busca, leito_busca, nome_busca = _analisar_componente_peculiaridade(termo_bruto)
+            candidatos_ativos = [it for it in todos_itens if not it.get("excluido")]
+            selecionados = []
+
+            if na_busca:
+                selecionados = [
+                    it for it in candidatos_ativos
+                    if na_busca in it.get("atendimento", "") or na_busca in it.get("nome", "")
+                ]
+
+            if not selecionados and nome_busca:
+                nome_busca_norm = normalizar_texto(nome_busca)
+                setor_matches = [it for it in candidatos_ativos if _casar_setor_ou_localizacao(nome_busca_norm, it)]
+                if setor_matches:
+                    selecionados = setor_matches
+                elif len(nome_busca_norm) >= 3:
+                    nome_matches = [it for it in candidatos_ativos if nome_busca_norm in normalizar_texto(it["nome"])]
+                    if len(nome_matches) > 1 and leito_busca:
+                        desempate = [it for it in nome_matches if _casar_leito_item(leito_busca, it)]
+                        selecionados = desempate if desempate else nome_matches
+                    else:
+                        selecionados = nome_matches
+
+            if not selecionados and not na_busca and not nome_busca and leito_busca:
+                leito_busca_norm = normalizar_texto(leito_busca)
+                setor_matches = [it for it in candidatos_ativos if _casar_setor_ou_localizacao(leito_busca_norm, it)]
+                if setor_matches:
+                    selecionados = setor_matches
+                else:
+                    selecionados = [it for it in candidatos_ativos if _casar_leito_item(leito_busca, it)]
 
             encontrados = []
-            for item in todos_itens:
-                if item.get("excluido"):
-                    continue
-                nome_norm = normalizar_texto(item["nome"])
-                leito_norm = normalizar_texto(item.get("leito", "")).replace(" ", "")
-                termo_sem_espaco = termo_norm.replace(" ", "").replace("-", "")
+            for item in selecionados:
+                if eh_exclusao:
+                    item["excluido"] = True
+                elif eh_juntos and grupo_juntos_atual is not None:
+                    if item not in grupo_juntos_atual:
+                        grupo_juntos_atual.append(item)
+                else:
+                    item["medico_fixo"] = med_num
 
-                match_nome = termo_norm in nome_norm
-                match_leito = termo_sem_espaco.isdigit() and len(termo_sem_espaco) >= 4 and (
-                    termo_sem_espaco in leito_norm or termo_sem_espaco in nome_norm.replace(" ", "").replace("-", "")
-                )
-
-                if match_nome or match_leito:
-                    if eh_exclusao:
-                        item["excluido"] = True
-                    else:
-                        item["medico_fixo"] = med_num
-                    tag = f"[{item['origem']}] " if item["origem"] != "PDF" else ""
-                    leito_lbl = f" ({item['leito']})" if item.get("leito") else ""
-                    encontrados.append(f"{tag}{item['nome']}{leito_lbl}")
+                leito_lbl = f" ({item['leito']})" if item.get("leito") else ""
+                desc = f"{item['nome']}{leito_lbl}"
+                if desc not in encontrados:
+                    encontrados.append(desc)
 
             if encontrados:
                 if eh_exclusao:
                     avisos.append(f"Excluído: {', '.join(encontrados)}")
+                elif eh_juntos:
+                    avisos.append(f"Agrupados juntos: {', '.join(encontrados)}")
                 else:
-                    avisos.append(f"Fixado em M{med_num}: {', '.join(encontrados)}")
+                    avisos.append(f"Fixado no Nº {med_num}: {', '.join(encontrados)}")
             else:
-                alvo_lbl = "exclusão" if eh_exclusao else f"regra M{med_num}"
-                avisos.append(f"Aviso: nenhum paciente encontrado para '{termo}' ({alvo_lbl})")
+                alvo_lbl = "exclusão" if eh_exclusao else ("agrupamento" if eh_juntos else f"regra Nº {med_num}")
+                avisos.append(f"Aviso: nenhum paciente/setor encontrado para '{termo_bruto}' ({alvo_lbl})")
 
-    return avisos
+    return avisos, grupos_juntos
 
 
-def particionar_blocos_continuos_dp(itens_livres, fixos_por_medico, k, peso_extra_global=0.0):
+def particionar_blocos_continuos_dp(
+    itens_livres,
+    fixos_por_medico,
+    k,
+    peso_extra_global=0.0,
+    qtd_extra_global=0,
+):
+    """Particiona em blocos contínuos por leito, mantendo tamanhos e cargas equilibrados."""
     n = len(itens_livres)
     if n == 0:
         return [[] for _ in range(k)]
@@ -310,8 +552,11 @@ def particionar_blocos_continuos_dp(itens_livres, fixos_por_medico, k, peso_extr
         prefixo_peso[i + 1] = prefixo_peso[i] + pesos[i]
 
     peso_fixo_total = sum(sum(p["peso"] for p in g) for g in fixos_por_medico)
+    qtd_fixa_total = sum(len(g) for g in fixos_por_medico)
+
     custo_desloc_estimado = (k - 1) * 0.35 + (CUSTO_DESLOC_MIRANTE if any(x["loc_key"][0] == 2 for x in itens_livres) else 0.0)
     carga_ideal = (prefixo_peso[n] + peso_fixo_total + peso_extra_global + custo_desloc_estimado) / k
+    qtd_media = (n + qtd_fixa_total + qtd_extra_global) / k
 
     dp = [[float("inf")] * (n + 1) for _ in range(k + 1)]
     corte = [[0] * (n + 1) for _ in range(k + 1)]
@@ -320,6 +565,7 @@ def particionar_blocos_continuos_dp(itens_livres, fixos_por_medico, k, peso_extr
     for j in range(1, k + 1):
         fixos_med = fixos_por_medico[j - 1]
         peso_fixo_med = sum(p["peso"] for p in fixos_med)
+        qtd_fixa_med = len(fixos_med)
         locs_fixas_med = [p["loc_key"] for p in fixos_med]
 
         for i in range(0, n + 1):
@@ -332,9 +578,10 @@ def particionar_blocos_continuos_dp(itens_livres, fixos_por_medico, k, peso_extr
 
                 bloco = itens_livres[p:i]
                 soma_pacientes = prefixo_peso[i] - prefixo_peso[p]
+                qtd_pacs_med = qtd_fixa_med + (i - p)
+
                 locs_bloco = locs_fixas_med + [x["loc_key"] for x in bloco]
                 custo_desloc = calcular_custo_deslocamento_grupo(locs_bloco)
-
                 carga_total_med = peso_fixo_med + soma_pacientes + custo_desloc
 
                 penalidade_corte_andar = 0.0
@@ -343,11 +590,18 @@ def particionar_blocos_continuos_dp(itens_livres, fixos_por_medico, k, peso_extr
                     loc_ini = itens_livres[p]["loc_key"]
                     if loc_ant[:3] == loc_ini[:3]:
                         penalidade_corte_andar = 0.25
-                    # Regra absoluta: não dividir o Mirante (prédio 2) entre dois médicos
                     if loc_ant[0] == 2 and loc_ini[0] == 2:
                         penalidade_corte_andar += 200.0
 
-                custo = dp[j - 1][p] + ((carga_total_med - carga_ideal) ** 2) * 2.0 + penalidade_corte_andar
+                desvio_qtd = abs(qtd_pacs_med - qtd_media)
+                penalidade_limite_qtd = ((desvio_qtd - 1.05) ** 2) * 400.0 if desvio_qtd > 1.05 else 0.0
+
+                custo = (
+                    dp[j - 1][p]
+                    + ((carga_total_med - carga_ideal) ** 2) * 2.0
+                    + penalidade_corte_andar
+                    + penalidade_limite_qtd
+                )
                 if custo < dp[j][i]:
                     dp[j][i] = custo
                     corte[j][i] = p
@@ -362,71 +616,94 @@ def particionar_blocos_continuos_dp(itens_livres, fixos_por_medico, k, peso_extr
     return grupos
 
 
-def escolher_medico_item_extra(item, grupos_finais):
-    # Se já foi fixado manualmente nas peculiaridades (M1..Mk), respeita imediatamente
+def escolher_medico_admissao(item, grupos_finais):
+    """
+    Aloca uma admissão nova respeitando:
+      - O número com Mirante não recebe admissões (se houver alternativa)
+      - Diferença máxima de admissões <= 2 e pacientes <= 2
+      - Preferência por quem tem menos admissões e menor carga
+    """
     if item.get("medico_fixo") is not None:
         return item["medico_fixo"] - 1
 
     loc_ic = item["loc_key"]
-    torre_ic = item.get("torre")
+    menor_qtd = min(len(g) for g in grupos_finais) if grupos_finais else 0
+    menor_adm = min(contar_admissoes_grupo(g) for g in grupos_finais) if grupos_finais else 0
 
-    def tem_na_lista_original(grupo, pred):
-        return any(p.get("origem") == "PDF" and pred(p["loc_key"]) for p in grupo)
+    def tem_mirante(g):
+        return any(p["loc_key"][0] == 2 for p in g)
 
-    def ja_tem_qualquer_no_mirante(grupo):
-        return any(p["loc_key"][0] == 2 for p in grupo)
+    sem_mirante = [i for i, g in enumerate(grupos_finais) if not tem_mirante(g)]
+    pool = sem_mirante if sem_mirante else list(range(len(grupos_finais)))
 
-    eh_mirante = (loc_ic[0] == 2) or (torre_ic in (6, 7))
-    if eh_mirante:
-        # Regra absoluta: TODO o Mirante (PDF + ICs + ADMs) fica com UM único médico
-        ja_no_mirante = [i for i, g in enumerate(grupos_finais) if ja_tem_qualquer_no_mirante(g)]
-        if ja_no_mirante:
-            return min(ja_no_mirante, key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
-        return min(range(len(grupos_finais)), key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+    elegiveis = [
+        i for i in pool
+        if (contar_admissoes_grupo(grupos_finais[i]) + 1 - menor_adm) <= MAX_DIF_ADMISSOES
+        and (len(grupos_finais[i]) + 1 - menor_qtd) <= MAX_DIF_PACIENTES
+    ]
+    if not elegiveis:
+        elegiveis = [
+            i for i in pool
+            if (contar_admissoes_grupo(grupos_finais[i]) + 1 - menor_adm) <= MAX_DIF_ADMISSOES
+        ] or pool
+
+    min_adm_eleg = min(contar_admissoes_grupo(grupos_finais[i]) for i in elegiveis)
+    candidatos = [i for i in elegiveis if contar_admissoes_grupo(grupos_finais[i]) <= min_adm_eleg]
+
+    def score(i):
+        return (
+            round(calcular_carga_total_medico(grupos_finais[i]), 2),
+            len(grupos_finais[i]),
+        )
 
     if loc_ic[0] == 1:
-        predio_ic, eixo_torre, andar_ic, quarto_ic, _ = loc_ic
-
-        # Torre 4 (2º subsolo: PREXA / Hemo) -> preferir quem já passa nas Torres 3, 4 ou 5
-        if eixo_torre == 4:
-            no_eixo_3_5 = [
-                i for i, g in enumerate(grupos_finais)
-                if tem_na_lista_original(g, lambda lk: lk[0] == 1 and lk[1] in (3, 4, 5))
-            ]
-            if no_eixo_3_5:
-                return min(no_eixo_3_5, key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
-
-        if quarto_ic != 50 and andar_ic >= 0:
-            mesmo_quarto = [
-                i for i, g in enumerate(grupos_finais)
-                if tem_na_lista_original(g, lambda lk: lk[:4] == (predio_ic, eixo_torre, andar_ic, quarto_ic))
-            ]
-            if mesmo_quarto:
-                return min(mesmo_quarto, key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
-
-            mesmo_andar = [
-                i for i, g in enumerate(grupos_finais)
-                if tem_na_lista_original(g, lambda lk: lk[:3] == (predio_ic, eixo_torre, andar_ic))
-            ]
-            if mesmo_andar:
-                return min(mesmo_andar, key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+        predio_ic, eixo_torre, andar_ic, _, _ = loc_ic
+        mesmo_andar = [
+            i for i in candidatos
+            if any(p["loc_key"][:3] == (predio_ic, eixo_torre, andar_ic) for p in grupos_finais[i])
+        ]
+        if mesmo_andar:
+            return min(mesmo_andar, key=score)
 
         mesma_torre = [
-            i for i, g in enumerate(grupos_finais)
-            if tem_na_lista_original(g, lambda lk: lk[:2] == (predio_ic, eixo_torre))
+            i for i in candidatos
+            if any(p["loc_key"][:2] == (predio_ic, eixo_torre) for p in grupos_finais[i])
         ]
         if mesma_torre:
-            return min(mesma_torre, key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+            return min(mesma_torre, key=score)
 
-    elif torre_ic:
-        mesma_torre = [
-            i for i, g in enumerate(grupos_finais)
-            if tem_na_lista_original(g, lambda lk: lk[:2] == (1, int(torre_ic)))
-        ]
-        if mesma_torre:
-            return min(mesma_torre, key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+    return min(candidatos, key=score)
 
-    return min(range(len(grupos_finais)), key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+
+def resolver_grupos_juntos(grupos_juntos, grupos_finais):
+    for grupo in grupos_juntos:
+        ativos = [it for it in grupo if not it.get("excluido")]
+        if len(ativos) < 2:
+            continue
+
+        med_escolhido = None
+        for it in ativos:
+            if it.get("medico_fixo") is not None:
+                med_escolhido = it["medico_fixo"] - 1
+                break
+        if med_escolhido is None:
+            for it in ativos:
+                for idx_m, g in enumerate(grupos_finais):
+                    if it in g:
+                        med_escolhido = idx_m
+                        break
+                if med_escolhido is not None:
+                    break
+        if med_escolhido is None:
+            med_escolhido = min(range(len(grupos_finais)), key=lambda i: calcular_carga_total_medico(grupos_finais[i]))
+
+        for it in ativos:
+            for g in grupos_finais:
+                if it in g:
+                    g.remove(it)
+            grupos_finais[med_escolhido].append(it)
+            it["medico"] = med_escolhido + 1
+            it["medico_fixo"] = med_escolhido + 1
 
 
 def rebalancear_fronteiras_finais(grupos_finais):
@@ -439,13 +716,27 @@ def rebalancear_fronteiras_finais(grupos_finais):
         media = sum(cargas) / k
         variancia = sum((c - media) ** 2 for c in cargas)
         amplitude = max(cargas) - min(cargas)
+
+        qtds = [len(g) for g in grupos_finais]
+        excesso_dif_qtd = max(0, (max(qtds) - min(qtds)) - MAX_DIF_PACIENTES)
+        penal_limite_qtd = (excesso_dif_qtd ** 2) * 5000.0
+
+        adms = [contar_admissoes_grupo(g) for g in grupos_finais]
+        excesso_dif_adm = max(0, (max(adms) - min(adms)) - MAX_DIF_ADMISSOES)
+        penal_limite_adm = (excesso_dif_adm ** 2) * 5000.0
+
         medicos_mirante = sum(1 for g in grupos_finais if any(p["loc_key"][0] == 2 for p in g))
         penal_mirante = max(0, medicos_mirante - 1) * 200.0
-        return variancia + 0.5 * (amplitude ** 2) + penal_mirante
 
-    for _ in range(60):
+        penal_adm_mirante = sum(
+            contar_admissoes_grupo(g) * 150.0 for g in grupos_finais if any(p["loc_key"][0] == 2 for p in g)
+        )
+
+        return variancia + 0.5 * (amplitude ** 2) + penal_limite_qtd + penal_limite_adm + penal_mirante + penal_adm_mirante
+
+    for _ in range(100):
         melhor_obj = objetivo_global()
-        melhor_cadeia = None
+        melhor_acao = None
 
         for b in range(1, k):
             for a in range(0, b):
@@ -454,7 +745,7 @@ def rebalancear_fronteiras_finais(grupos_finais):
                 for step in range(b, a, -1):
                     moveis = [
                         p for p in grupos_finais[step]
-                        if p.get("origem") == "PDF" and p.get("medico_fixo") is None
+                        if not p.get("novo") and p.get("medico_fixo") is None
                     ]
                     if len(moveis) <= 1:
                         valido = False
@@ -469,7 +760,7 @@ def rebalancear_fronteiras_finais(grupos_finais):
                     obj = objetivo_global()
                     if obj < melhor_obj - 0.02:
                         melhor_obj = obj
-                        melhor_cadeia = ("esq", a, b)
+                        melhor_acao = ("esq", a, b)
 
                 for step, cand in reversed(movidos):
                     grupos_finais[step - 1].remove(cand)
@@ -483,7 +774,7 @@ def rebalancear_fronteiras_finais(grupos_finais):
                 for step in range(a, b):
                     moveis = [
                         p for p in grupos_finais[step]
-                        if p.get("origem") == "PDF" and p.get("medico_fixo") is None
+                        if not p.get("novo") and p.get("medico_fixo") is None
                     ]
                     if len(moveis) <= 1:
                         valido = False
@@ -498,22 +789,22 @@ def rebalancear_fronteiras_finais(grupos_finais):
                     obj = objetivo_global()
                     if obj < melhor_obj - 0.02:
                         melhor_obj = obj
-                        melhor_cadeia = ("dir", a, b)
+                        melhor_acao = ("dir", a, b)
 
                 for step, cand in reversed(movidos):
                     grupos_finais[step + 1].remove(cand)
                     grupos_finais[step].append(cand)
                     cand["medico"] = step + 1
 
-        if not melhor_cadeia:
+        if not melhor_acao:
             break
 
-        direcao, a, b = melhor_cadeia
-        if direcao == "esq":
+        tipo, a, b = melhor_acao
+        if tipo == "esq":
             for step in range(b, a, -1):
                 moveis = [
                     p for p in grupos_finais[step]
-                    if p.get("origem") == "PDF" and p.get("medico_fixo") is None
+                    if not p.get("novo") and p.get("medico_fixo") is None
                 ]
                 cand = moveis[0]
                 grupos_finais[step].remove(cand)
@@ -523,7 +814,7 @@ def rebalancear_fronteiras_finais(grupos_finais):
             for step in range(a, b):
                 moveis = [
                     p for p in grupos_finais[step]
-                    if p.get("origem") == "PDF" and p.get("medico_fixo") is None
+                    if not p.get("novo") and p.get("medico_fixo") is None
                 ]
                 cand = moveis[-1]
                 grupos_finais[step].remove(cand)
@@ -582,7 +873,7 @@ def extrair_dados_pdf(doc):
         m_adm = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", bloco_dir)
         admissao = m_adm.group(1) if m_adm else ""
         leito = re.sub(r"\b\d{2}/\d{2}/\d{4}\b", "", bloco_dir).strip()
-        leito = re.sub(r"\s+", " ", leito)
+        leito = formatar_leito_exibicao(leito)
 
         if not leito:
             continue
@@ -597,6 +888,7 @@ def extrair_dados_pdf(doc):
 
         pacientes.append({
             "origem": "PDF",
+            "etiqueta": "admissão hoje" if eh_novo else "",
             "nome": nome,
             "atendimento": atendimento,
             "admissao": admissao,
@@ -611,17 +903,55 @@ def extrair_dados_pdf(doc):
     return pacientes, em_cc, data_doc, rodape_info, crm_info
 
 
-def processar_divisao(pdf_bytes, num_medicos, peculiaridades, interconsultas_raw, admissoes_raw):
-    doc_orig = fitz.open(stream=pdf_bytes, filetype="pdf")
-    pacientes, em_cc, data_doc, rodape_info, crm_info = extrair_dados_pdf(doc_orig)
+def formatar_data_cabecalho(data_doc: str, num_medicos: int, total_pacs: int) -> str:
+    dias_semana = [
+        "Segunda-feira",
+        "Terça-feira",
+        "Quarta-feira",
+        "Quinta-feira",
+        "Sexta-feira",
+        "Sábado",
+        "Domingo",
+    ]
+    try:
+        dt = datetime.strptime(data_doc, "%d/%m/%Y")
+        dia_str = dias_semana[dt.weekday()]
+        return f"{dia_str}, {data_doc} · {num_medicos} números · {total_pacs} pacientes"
+    except Exception:
+        return f"{data_doc} · {num_medicos} números · {total_pacs} pacientes"
 
-    itens_ic = []
-    for ic in interconsultas_raw:
-        itens_ic.append({
+
+def processar_divisao(
+    pdf_bytes,
+    num_medicos,
+    peculiaridades,
+    itens_drive,
+    interconsultas_manuais,
+    admissoes_manuais,
+):
+    doc_orig = fitz.open(stream=pdf_bytes, filetype="pdf")
+    pacientes_pdf, em_cc, data_doc, rodape_info, crm_info = extrair_dados_pdf(doc_orig)
+
+    nas_existentes = {p["atendimento"].strip() for p in pacientes_pdf if p.get("atendimento")}
+    nomes_existentes = {normalizar_texto(p["nome"]) for p in pacientes_pdf}
+
+    itens_drive_filtrados = []
+    for it in itens_drive:
+        na_it = (it.get("atendimento") or "").strip()
+        nome_it = normalizar_texto(it["nome"])
+        if (na_it and na_it in nas_existentes) or (nome_it in nomes_existentes):
+            continue
+        itens_drive_filtrados.append(dict(it))
+
+    itens_ic_extra = []
+    for ic in interconsultas_manuais:
+        itens_ic_extra.append({
             "origem": "IC",
-            "nome": ic["texto"],
+            "etiqueta": "interconsulta",
+            "nome": ic["nome"],
+            "atendimento": ic["atendimento"],
+            "admissao": "",
             "leito": ic["leito"],
-            "torre": ic["torre"],
             "loc_key": ic["loc_key"],
             "peso": PESO_INTERCONSULTA,
             "novo": False,
@@ -629,13 +959,15 @@ def processar_divisao(pdf_bytes, num_medicos, peculiaridades, interconsultas_raw
             "excluido": False,
         })
 
-    itens_adm = []
-    for adm in admissoes_raw:
-        itens_adm.append({
+    itens_adm_extra = []
+    for adm in admissoes_manuais:
+        itens_adm_extra.append({
             "origem": "ADM",
-            "nome": adm["texto"],
+            "etiqueta": "admissão hoje",
+            "nome": adm["nome"],
+            "atendimento": adm["atendimento"],
+            "admissao": data_doc,
             "leito": adm["leito"],
-            "torre": adm["torre"],
             "loc_key": adm["loc_key"],
             "peso": PESO_ADMISSAO_NOVA,
             "novo": True,
@@ -643,32 +975,36 @@ def processar_divisao(pdf_bytes, num_medicos, peculiaridades, interconsultas_raw
             "excluido": False,
         })
 
-    todos_itens = pacientes + itens_ic + itens_adm
-    avisos_fixos = aplicar_peculiaridades_globais(todos_itens, peculiaridades, num_medicos)
+    todos_itens = pacientes_pdf + itens_drive_filtrados + itens_ic_extra + itens_adm_extra
+    avisos_fixos, grupos_juntos = aplicar_peculiaridades_globais(todos_itens, peculiaridades, num_medicos)
 
-    pacientes = [p for p in pacientes if not p.get("excluido")]
-    itens_ic = [ic for ic in itens_ic if not ic.get("excluido")]
-    itens_adm = [adm for adm in itens_adm if not adm.get("excluido")]
+    ativos = [it for it in todos_itens if not it.get("excluido")]
 
     fixos_por_medico = [[] for _ in range(num_medicos)]
-    pacientes_livres = []
+    base_continua_livre = []
+    admissoes_livres = []
 
-    for p in pacientes:
-        if p["medico_fixo"] is not None:
-            idx = p["medico_fixo"] - 1
-            p["medico"] = p["medico_fixo"]
-            fixos_por_medico[idx].append(p)
+    for it in ativos:
+        if it["medico_fixo"] is not None:
+            idx = it["medico_fixo"] - 1
+            it["medico"] = it["medico_fixo"]
+            fixos_por_medico[idx].append(it)
+        elif it.get("novo"):
+            admissoes_livres.append(it)
         else:
-            pacientes_livres.append(p)
+            base_continua_livre.append(it)
 
-    pacientes_livres.sort(key=lambda p: p["loc_key"])
-    peso_extra_global = sum(ic["peso"] for ic in itens_ic) + sum(adm["peso"] for adm in itens_adm)
+    base_continua_livre.sort(key=lambda x: (x["loc_key"], normalizar_texto(x["nome"])))
+
+    peso_adms = sum(a["peso"] for a in admissoes_livres)
+    qtd_adms = len(admissoes_livres)
 
     grupos_livres = particionar_blocos_continuos_dp(
-        pacientes_livres,
+        base_continua_livre,
         fixos_por_medico,
         num_medicos,
-        peso_extra_global=peso_extra_global,
+        peso_extra_global=peso_adms,
+        qtd_extra_global=qtd_adms,
     )
 
     grupos_finais = [[] for _ in range(num_medicos)]
@@ -679,163 +1015,178 @@ def processar_divisao(pdf_bytes, num_medicos, peculiaridades, interconsultas_raw
             p["medico"] = idx_med + 1
             grupos_finais[idx_med].append(p)
 
-    # Ordena ICs e ADMs para processar primeiro quem já tem médico fixo ou está no Mirante
-    itens_ic_ord = sorted(
-        itens_ic,
-        key=lambda x: (0 if x["medico_fixo"] is not None else 1, 0 if x["loc_key"][0] == 2 else 1),
-    )
-    ics_alocadas = []
-    for ic in itens_ic_ord:
-        idx_med = escolher_medico_item_extra(ic, grupos_finais)
-        grupos_finais[idx_med].append(ic)
-        ics_alocadas.append((ic, idx_med))
-
-    itens_adm_ord = sorted(
-        itens_adm,
-        key=lambda x: (0 if x["medico_fixo"] is not None else 1, 0 if x["loc_key"][0] == 2 else 1),
-    )
-    adms_alocadas = []
-    for adm in itens_adm_ord:
-        idx_med = escolher_medico_item_extra(adm, grupos_finais)
+    admissoes_livres.sort(key=lambda x: x["loc_key"])
+    for adm in admissoes_livres:
+        idx_med = escolher_medico_admissao(adm, grupos_finais)
+        adm["medico"] = idx_med + 1
         grupos_finais[idx_med].append(adm)
-        adms_alocadas.append((adm, idx_med))
 
+    resolver_grupos_juntos(grupos_juntos, grupos_finais)
     rebalancear_fronteiras_finais(grupos_finais)
 
-    todas_linhas_tabela = []
-    for p_cc in em_cc:
-        todas_linhas_tabela.append({"tipo": "CC", **p_cc})
-    for p in sorted(pacientes, key=lambda x: x["loc_key"]):
-        todas_linhas_tabela.append({"tipo": "ATIVO", **p})
+    for idx_m in range(num_medicos):
+        grupos_finais[idx_m].sort(key=lambda x: (x["loc_key"], normalizar_texto(x["nome"])))
+        for p in grupos_finais[idx_m]:
+            p["medico"] = idx_m + 1
 
+    # --- Renderização visual unificada (v2.0) ---
     largura = 595.0
     altura_base = 842.0
-    altura_linha = 12.6
-    y_inicio_tabela = 86.0
-    altura_tabela = len(todas_linhas_tabela) * altura_linha
+    altura_linha = 13.4
+    y_inicio_tabela = 84.0
 
-    bloco_extras = 40
-    if ics_alocadas:
-        bloco_extras += 18 + len(ics_alocadas) * 16.5
-    if adms_alocadas:
-        bloco_extras += 18 + len(adms_alocadas) * 16.5
-
-    altura_necessaria = max(altura_base, y_inicio_tabela + altura_tabela + bloco_extras + 45)
+    total_linhas_render = len(em_cc) + sum(len(g) for g in grupos_finais)
+    altura_tabela = total_linhas_render * altura_linha
+    altura_necessaria = max(altura_base, y_inicio_tabela + altura_tabela + 54)
 
     doc = fitz.open()
     page = doc.new_page(width=largura, height=altura_necessaria)
 
-    page.draw_rect(fitz.Rect(18, 16, largura - 18, altura_necessaria - 16), color=(0.35, 0.35, 0.35), width=0.8)
+    page.draw_rect(fitz.Rect(16, 14, largura - 16, altura_necessaria - 14), color=(0.55, 0.55, 0.55), width=0.7)
 
-    page.insert_text(
-        (132, 46),
-        "BP - Pacientes Internados (ocupação hospitalar)",
-        fontsize=14.5,
-        fontname="hebo",
-        color=(0.05, 0.05, 0.05),
-    )
+    titulo_str = "BP - Cardiologia · Divisão automática"
+    w_tit = fitz.get_text_length(titulo_str, fontname="hebo", fontsize=14.5)
+    page.insert_text(((largura - w_tit) / 2, 38), titulo_str, fontsize=14.5, fontname="hebo", color=(0.08, 0.08, 0.08))
 
-    y_cab = 72.0
-    page.draw_rect(fitz.Rect(24, y_cab, largura - 24, y_cab + 13), color=(0.4, 0.4, 0.4), fill=(0.93, 0.93, 0.93), width=0.5)
-    page.insert_text((28, y_cab + 9.5), "Paciente", fontsize=8.2, fontname="hebo")
-    page.insert_text((200, y_cab + 9.5), "Atendimento Médico", fontsize=8.2, fontname="hebo")
-    page.insert_text((422, y_cab + 9.5), "Admissão", fontsize=8.2, fontname="hebo")
-    page.insert_text((484, y_cab + 9.5), "UI / Leito", fontsize=8.2, fontname="hebo")
-    page.insert_text((544, y_cab + 9.5), "Méd", fontsize=8.2, fontname="hebo")
+    sub_str = formatar_data_cabecalho(data_doc, num_medicos, sum(len(g) for g in grupos_finais))
+    w_sub = fitz.get_text_length(sub_str, fontname="helv", fontsize=8.8)
+    page.insert_text(((largura - w_sub) / 2, 52), sub_str, fontsize=8.8, fontname="helv", color=(0.35, 0.35, 0.35))
+
+    x_esq = 24.0
+    x_dir = largura - 24.0
+    x_col_med = 516.0
+    y_cab = 69.0
+
+    page.draw_rect(fitz.Rect(x_esq, y_cab, x_dir, y_cab + 14), color=(0.65, 0.65, 0.65), fill=(0.94, 0.94, 0.94), width=0.5)
+    page.insert_text((30, y_cab + 10.2), "Paciente", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((312, y_cab + 10.2), "Atendimento", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((368, y_cab + 10.2), "Admissão", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((442, y_cab + 10.2), "UI / Leito", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((537, y_cab + 10.2), "Nº", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+
+    def desenhar_etiqueta_pill(x_pos, y_top, texto_pill, tipo_pill):
+        if not texto_pill:
+            return
+        if tipo_pill == "admissão hoje":
+            fill_p = (0.93, 0.97, 0.92)
+            border_p = (0.45, 0.68, 0.45)
+            txt_p = (0.20, 0.45, 0.22)
+        elif tipo_pill == "convênio":
+            fill_p = (0.92, 0.94, 0.99)
+            border_p = (0.50, 0.60, 0.82)
+            txt_p = (0.22, 0.32, 0.58)
+        else:
+            fill_p = (0.99, 0.96, 0.90)
+            border_p = (0.78, 0.64, 0.42)
+            txt_p = (0.52, 0.36, 0.16)
+
+        w_txt = fitz.get_text_length(texto_pill, fontname="helv", fontsize=6.2)
+        pill_rect = fitz.Rect(x_pos, y_top + 2.3, x_pos + w_txt + 7.0, y_top + altura_linha - 2.3)
+        page.draw_rect(pill_rect, color=border_p, fill=fill_p, width=0.45)
+        page.insert_text((x_pos + 3.5, y_top + 9.2), texto_pill, fontsize=6.2, fontname="helv", color=txt_p)
 
     y = y_inicio_tabela
-    for item in todas_linhas_tabela:
-        row_rect = fitz.Rect(24, y, largura - 24, y + altura_linha)
 
-        if item["tipo"] == "CC":
-            page.draw_rect(row_rect, color=(0.82, 0.82, 0.82), fill=(0.92, 0.92, 0.92), width=0.3)
-            cor_txt = (0.45, 0.45, 0.45)
-            label_med = "CC"
-            fill_badge = (0.96, 0.96, 0.96)
-        else:
-            med = item["medico"]
-            cor_fundo = CORES_MEDICOS[(med - 1) % len(CORES_MEDICOS)]
-            page.draw_rect(row_rect, color=(0.82, 0.82, 0.82), fill=cor_fundo, width=0.3)
-            cor_txt = (0.05, 0.05, 0.05)
-            label_med = f"M{med}*" if item.get("medico_fixo") else f"M{med}"
-            fill_badge = (1, 1, 1)
-
-        y_txt = y + 9.3
-        page.insert_text((28, y_txt), item["nome"][:34], fontsize=8.0, fontname="helv", color=cor_txt)
-        page.insert_text((200, y_txt), item["atendimento"][:40], fontsize=8.0, fontname="helv", color=cor_txt)
-        page.insert_text((422, y_txt), item["admissao"], fontsize=8.0, fontname="helv", color=cor_txt)
-        page.insert_text((484, y_txt), item["leito"], fontsize=8.0, fontname="hebo", color=cor_txt)
-
-        badge = fitz.Rect(541, y + 1.0, largura - 26, y + altura_linha - 1.0)
-        page.draw_rect(badge, color=(0.25, 0.25, 0.25), fill=fill_badge, width=0.6)
-        x_badge = 545.5 if "*" in label_med else 548.5
-        page.insert_text((x_badge, y_txt), label_med, fontsize=8.0, fontname="hebo", color=(0.05, 0.05, 0.05))
-
+    for item_cc in em_cc:
+        row_rect = fitz.Rect(x_esq, y, x_dir, y + altura_linha)
+        page.draw_rect(row_rect, color=(0.82, 0.82, 0.82), fill=(0.93, 0.93, 0.93), width=0.3)
+        y_txt = y + 9.8
+        page.insert_text((30, y_txt), item_cc["nome"][:42], fontsize=8.0, fontname="helv", color=(0.45, 0.45, 0.45))
+        page.insert_text((312, y_txt), item_cc["atendimento"][:12], fontsize=7.8, fontname="helv", color=(0.45, 0.45, 0.45))
+        page.insert_text((368, y_txt), item_cc["admissao"], fontsize=7.8, fontname="helv", color=(0.45, 0.45, 0.45))
+        page.insert_text((442, y_txt), item_cc["leito"], fontsize=8.0, fontname="hebo", color=(0.45, 0.45, 0.45))
+        page.insert_text((536, y_txt), "CC", fontsize=8.0, fontname="hebo", color=(0.45, 0.45, 0.45))
         y += altura_linha
 
-    y_cursor = y + 12
+    for idx_m in range(num_medicos):
+        grupo = grupos_finais[idx_m]
+        if not grupo:
+            continue
 
-    def desenhar_item_extra(item_obj, idx_med, tag_tipo):
-        nonlocal y_cursor
-        med = idx_med + 1
-        cor = CORES_MEDICOS[(med - 1) % len(CORES_MEDICOS)]
-        label_med = f"M{med}*" if item_obj.get("medico_fixo") else f"M{med}"
+        y_bloco_ini = y
+        cor_fundo = CORES_MEDICOS[idx_m % len(CORES_MEDICOS)]
 
-        box = fitz.Rect(24, y_cursor, largura - 24, y_cursor + 14.5)
-        page.draw_rect(box, color=(0.55, 0.55, 0.55), fill=cor, width=0.5)
+        for p in grupo:
+            row_rect = fitz.Rect(x_esq, y, x_col_med, y + altura_linha)
+            page.draw_rect(row_rect, color=(0.80, 0.80, 0.80), fill=cor_fundo, width=0.25)
 
-        badge = fitz.Rect(541, y_cursor + 1.2, largura - 26, y_cursor + 13.3)
-        page.draw_rect(badge, color=(0.25, 0.25, 0.25), fill=(1, 1, 1), width=0.6)
-        x_badge = 545.5 if "*" in label_med else 548.5
-        page.insert_text((x_badge, y_cursor + 10.2), label_med, fontsize=8.0, fontname="hebo", color=(0.05, 0.05, 0.05))
+            y_txt = y + 9.8
+            nome_exib = p["nome"][:36]
+            if p.get("medico_fixo") is not None:
+                nome_exib += " *"
+
+            page.insert_text((30, y_txt), nome_exib, fontsize=8.0, fontname="helv", color=(0.08, 0.08, 0.08))
+
+            etiqueta = p.get("etiqueta", "")
+            if etiqueta:
+                w_nome = fitz.get_text_length(nome_exib, fontname="helv", fontsize=8.0)
+                x_pill = min(30 + w_nome + 6.0, 250.0)
+                desenhar_etiqueta_pill(x_pill, y, etiqueta, etiqueta)
+
+            page.insert_text((312, y_txt), (p.get("atendimento") or "")[:12], fontsize=7.8, fontname="helv", color=(0.20, 0.20, 0.20))
+            page.insert_text((368, y_txt), p.get("admissao") or "", fontsize=7.8, fontname="helv", color=(0.20, 0.20, 0.20))
+            page.insert_text((442, y_txt), p.get("leito") or "", fontsize=8.0, fontname="hebo", color=(0.08, 0.08, 0.08))
+
+            y += altura_linha
+
+        y_bloco_fim = y
+        h_bloco = y_bloco_fim - y_bloco_ini
+        side_rect = fitz.Rect(x_col_med, y_bloco_ini, x_dir, y_bloco_fim)
+        page.draw_rect(side_rect, color=(0.65, 0.65, 0.65), fill=cor_fundo, width=0.5)
+        page.draw_line((x_esq, y_bloco_fim), (x_dir, y_bloco_fim), color=(0.60, 0.60, 0.60), width=0.6)
+
+        num_str = str(idx_m + 1)
+        pac_str = f"{len(grupo)} pac."
+        y_centro = y_bloco_ini + (h_bloco / 2)
+
+        w_num = fitz.get_text_length(num_str, fontname="hebo", fontsize=17.0)
+        w_pac = fitz.get_text_length(pac_str, fontname="helv", fontsize=7.2)
 
         page.insert_text(
-            (28, y_cursor + 10.5),
-            f"[{tag_tipo}] {item_obj['nome']}",
-            fontsize=8.2,
+            (x_col_med + (x_dir - x_col_med - w_num) / 2, y_centro + 2.0),
+            num_str,
+            fontsize=17.0,
             fontname="hebo",
-            color=(0.05, 0.05, 0.05),
+            color=(0.14, 0.25, 0.45),
         )
-        y_cursor += 16.5
+        page.insert_text(
+            (x_col_med + (x_dir - x_col_med - w_pac) / 2, y_centro + 12.5),
+            pac_str,
+            fontsize=7.2,
+            fontname="helv",
+            color=(0.35, 0.40, 0.48),
+        )
 
-    if ics_alocadas:
-        page.insert_text((24, y_cursor + 8), "INTERCONSULTAS:", fontsize=8.5, fontname="hebo")
-        y_cursor += 12
-        for item_ic, idx_med in ics_alocadas:
-            desenhar_item_extra(item_ic, idx_med, "IC")
-
-    if adms_alocadas:
-        y_cursor += 4
-        page.insert_text((24, y_cursor + 8), "ADMISSÕES EXTRAS:", fontsize=8.5, fontname="hebo")
-        y_cursor += 12
-        for item_adm, idx_med in adms_alocadas:
-            desenhar_item_extra(item_adm, idx_med, "ADM")
-
-    contagem_total = [len(g) for g in grupos_finais]
-    y_rodape_base = altura_necessaria - 34
-    resumo_txt = "Total por médico: " + " | ".join(
-        f"M{i+1}: {contagem_total[i]}" for i in range(num_medicos)
+    y_rodape = altura_necessaria - 30
+    nota_rodape = (
+        "Blocos seguidos de leito, tamanhos iguais. Cada um escolhe o seu número. "
+        "Fonte: Tasy (relatório 1092, SUS), interconsultas e equipe própria (convênio) ativas,"
     )
-    page.insert_text((24, y_rodape_base), resumo_txt, fontsize=8.5, fontname="hebo", color=(0.05, 0.05, 0.05))
-
-    y_linha_rodape = altura_necessaria - 22
-    page.draw_line((24, y_linha_rodape - 9), (largura - 24, y_linha_rodape - 9), color=(0.4, 0.4, 0.4), width=0.6)
-    page.insert_text((24, y_linha_rodape), rodape_info, fontsize=7.5, fontname="helv", color=(0.25, 0.25, 0.25))
-    page.insert_text((235, y_linha_rodape), "Página 1", fontsize=7.5, fontname="helv", color=(0.25, 0.25, 0.25))
-    page.insert_text((455, y_linha_rodape), crm_info, fontsize=7.5, fontname="helv", color=(0.25, 0.25, 0.25))
+    nota_rodape_2 = "admissões do NIR de hoje. O número com Mirante não recebe admissões."
+    page.insert_text((24, y_rodape), nota_rodape, fontsize=6.6, fontname="helv", color=(0.45, 0.45, 0.45))
+    page.insert_text((24, y_rodape + 8.5), nota_rodape_2, fontsize=6.6, fontname="helv", color=(0.45, 0.45, 0.45))
 
     pdf_out = doc.tobytes()
     png_out = page.get_pixmap(dpi=250).tobytes("png")
+
+    contagem_total = [len(g) for g in grupos_finais]
+    resumo_txt = "Total por número: " + " | ".join(
+        f"Nº {i+1}: {contagem_total[i]}" for i in range(num_medicos)
+    )
 
     tabela_cargas = []
     for i in range(num_medicos):
         c_total = calcular_carga_total_medico(grupos_finais[i])
         c_desloc = calcular_custo_deslocamento_grupo([p["loc_key"] for p in grupos_finais[i]])
-        qtd_adm = sum(1 for p in grupos_finais[i] if p.get("novo") or p.get("origem") == "ADM")
+        qtd_adm = contar_admissoes_grupo(grupos_finais[i])
+        qtd_ic = sum(1 for p in grupos_finais[i] if p.get("etiqueta") == "interconsulta")
+        qtd_conv = sum(1 for p in grupos_finais[i] if p.get("etiqueta") == "convênio")
         tabela_cargas.append({
-            "Médico": f"M{i+1}",
+            "Número": f"Nº {i+1}",
             "Pacientes": contagem_total[i],
             "Admissões": qtd_adm,
+            "ICs": qtd_ic,
+            "Convênio": qtd_conv,
             "Deslocamento": f"+{c_desloc:.2f}",
             "Carga Total": round(c_total, 2),
         })
@@ -844,45 +1195,57 @@ def processar_divisao(pdf_bytes, num_medicos, peculiaridades, interconsultas_raw
 
 
 # --- Interface Web (Streamlit) ---
-st.title("🏥 Divisão de Internados - BP (v2.0)")
-st.caption("Distribuição geográfica por torre, andar e carga de deslocamento.")
+st.title("🏥 Divisão de Internados - BP Cardiologia (v2.0)")
+st.caption("Bloco unificado por equipe com leitura automática de Interconsultas e Convênio do Google Drive.")
 
-arquivo_pdf = st.file_uploader("1. Envie o PDF da lista de internados", type=["pdf"])
-num_medicos = st.number_input("2. Número de médicos hoje", min_value=2, max_value=12, value=7, step=1)
+arquivo_pdf = st.file_uploader("1. Envie o PDF da lista SUS (Tasy - relatório 1092)", type=["pdf"])
+num_medicos = st.number_input("2. Número de equipes/médicos hoje", min_value=2, max_value=12, value=5, step=1)
+
+col_drv1, col_drv2 = st.columns([3, 1])
+with col_drv1:
+    usar_drive = st.checkbox("Sincronizar automaticamente 'Interconsultas Cardiologia BP' (Ativo = Sim)", value=True)
+with col_drv2:
+    if st.button("🔄 Atualizar Drive", use_container_width=True):
+        st.cache_data.clear()
+
+itens_drive = []
+if usar_drive:
+    itens_drive, erro_drive = carregar_planilha_drive_csv()
+    if erro_drive:
+        st.warning(f"Não foi possível ler a planilha automaticamente: {erro_drive}")
+    else:
+        qtd_ic_drv = sum(1 for x in itens_drive if x["etiqueta"] == "interconsulta")
+        qtd_conv_drv = sum(1 for x in itens_drive if x["etiqueta"] == "convênio")
+        with st.expander(
+            f"📋 Planilha Drive sincronizada: {len(itens_drive)} ativos ({qtd_ic_drv} interconsultas, {qtd_conv_drv} convênio)",
+            expanded=False,
+        ):
+            for idx, it in enumerate(itens_drive, start=1):
+                st.markdown(f"**{idx}.** `{it['leito']}` — {it['nome']} *({it['etiqueta']})*")
 
 peculiaridades_txt = st.text_area(
-    "3. Peculiaridades / Fixos / Exclusões (vale para lista, ICs e admissões)",
-    placeholder="Ex: M3: Paciente A, Paciente B\nExcluir: Paciente C, 1310 01",
-    height=85,
+    "3. Peculiaridades / Fixos / Exclusões (mantém a ação nas linhas abaixo até novo comando)",
+    placeholder="Ex:\nExclua\n1700-01\tFulano de Tal\n\nM1\nMirante\n\nManter Ciclano e Beltrano com o mesmo médico",
+    height=105,
 )
 
-interconsultas_txt = st.text_area(
-    "4. Interconsultas (cole direto do WhatsApp)",
-    placeholder="Cole aqui o texto com emojis e torres...",
-    height=140,
-)
+with st.expander("4. Entradas manuais extras que ainda não estão no PDF nem na planilha (opcional)"):
+    interconsultas_txt = st.text_area(
+        "Interconsultas extras",
+        placeholder="Ex: 3902-01 Maria da Silva",
+        height=70,
+    )
+    admissoes_txt = st.text_area(
+        "Admissões extras do NIR de hoje",
+        placeholder="Ex: 1320-01 João Souza",
+        height=70,
+    )
 
 linhas_ic_raw = [l.strip() for l in interconsultas_txt.splitlines() if l.strip()]
-interconsultas_parsed = interpretar_texto_livre_pacientes(linhas_ic_raw, prefixo_strip_regex=r"^\[IC\]\s*")
-
-if interconsultas_parsed:
-    with st.expander(f"🔎 Prévia das interconsultas ({len(interconsultas_parsed)} detectadas)", expanded=True):
-        for idx, ic in enumerate(interconsultas_parsed, start=1):
-            st.markdown(f"**{idx}.** `{ic['texto']}` → {ic['descricao_loc']}")
-
-admissoes_txt = st.text_area(
-    "5. Admissões extras que ainda não subiram no sistema (opcional)",
-    placeholder="Ex: Claudete - Hemo\nFulano - UTIE 02\nBeltrano - 2S",
-    height=85,
-)
+interconsultas_parsed = interpretar_texto_livre_pacientes(linhas_ic_raw, prefixo_strip_regex=r"^\[IC\]\s*", etiqueta_padrao="interconsulta")
 
 linhas_adm_raw = [l.strip() for l in admissoes_txt.splitlines() if l.strip()]
-admissoes_parsed = interpretar_texto_livre_pacientes(linhas_adm_raw, prefixo_strip_regex=r"^\[ADM\]\s*")
-
-if admissoes_parsed:
-    with st.expander(f"🔎 Prévia das admissões extras ({len(admissoes_parsed)} detectadas)", expanded=True):
-        for idx, adm in enumerate(admissoes_parsed, start=1):
-            st.markdown(f"**{idx}.** `{adm['texto']}` → {adm['descricao_loc']}")
+admissoes_parsed = interpretar_texto_livre_pacientes(linhas_adm_raw, prefixo_strip_regex=r"^\[ADM\]\s*", etiqueta_padrao="admissão hoje")
 
 if st.button("Gerar Divisão", type="primary", use_container_width=True):
     if not arquivo_pdf:
@@ -894,6 +1257,7 @@ if st.button("Gerar Divisão", type="primary", use_container_width=True):
             arquivo_pdf.read(),
             int(num_medicos),
             peculiaridades,
+            itens_drive,
             interconsultas_parsed,
             admissoes_parsed,
         )
@@ -910,7 +1274,7 @@ if st.button("Gerar Divisão", type="primary", use_container_width=True):
             st.download_button(
                 "📥 Baixar Imagem (PNG)",
                 data=png_out,
-                file_name="lista_dividida.png",
+                file_name="lista_dividida_v2.png",
                 mime="image/png",
                 use_container_width=True,
             )
@@ -918,10 +1282,10 @@ if st.button("Gerar Divisão", type="primary", use_container_width=True):
             st.download_button(
                 "📄 Baixar PDF",
                 data=pdf_out,
-                file_name="lista_dividida.pdf",
+                file_name="lista_dividida_v2.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
 
-        with st.expander("📊 Detalhamento de carga e deslocamento por médico"):
+        with st.expander("📊 Detalhamento de carga, etiquetas e deslocamento por número"):
             st.table(tabela_cargas)
