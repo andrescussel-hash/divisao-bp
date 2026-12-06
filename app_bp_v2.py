@@ -52,6 +52,18 @@ def normalizar_texto(txt: str) -> str:
     return "".join(c for c in nfkd if not unicodedata.combining(c)).lower().strip()
 
 
+def normalizar_data_ddmmaaaa(data_str: str) -> str:
+    """Padroniza datas como '6/12/2026' ou '06/12/26' para '06/12/2026'."""
+    s = (data_str or "").strip()
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})$", s)
+    if not m:
+        return s
+    dia, mes, ano = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if ano < 100:
+        ano += 2000
+    return f"{dia:02d}/{mes:02d}/{ano:04d}"
+
+
 def formatar_leito_exibicao(leito_raw: str) -> str:
     s = re.sub(r"[-\s]+", " ", (leito_raw or "").replace("\xa0", " ").strip().upper())
     m_full = re.match(r"^([1-7]\d{3})\s+(\d{1,2})$", s)
@@ -192,20 +204,20 @@ def carregar_planilha_drive_csv():
 
         na_val = row[i_na].strip() if i_na >= 0 and len(row) > i_na else ""
         tipo_raw = row[i_tipo].strip() if i_tipo >= 0 and len(row) > i_tipo else ""
-        data_ped = row[i_pedido].strip() if i_pedido >= 0 and len(row) > i_pedido else ""
+        data_ped = normalizar_data_ddmmaaaa(row[i_pedido]) if i_pedido >= 0 and len(row) > i_pedido else ""
 
         tipo_norm = normalizar_texto(tipo_raw)
         if "convenio" in tipo_norm or "propria" in tipo_norm:
-            etiqueta = "convênio"
+            etiquetas = ["convênio"]
             origem = "CONV"
         else:
-            etiqueta = "interconsulta"
+            etiquetas = ["interconsulta"]
             origem = "IC"
 
         leito_fmt = formatar_leito_exibicao(leito_raw)
         ativos_drive.append({
             "origem": origem,
-            "etiqueta": etiqueta,
+            "etiquetas": etiquetas,
             "nome": nome,
             "atendimento": na_val,
             "admissao": data_ped,
@@ -283,17 +295,13 @@ def interpretar_texto_livre_pacientes(linhas, prefixo_strip_regex=None, etiqueta
             "leito": leito_detectado or "",
             "loc_key": loc_key,
             "descricao_loc": descricao_loc,
-            "etiqueta": etiqueta_padrao,
+            "etiquetas": [etiqueta_padrao] if etiqueta_padrao else [],
         })
 
     return resultado
 
 
 def calcular_custo_deslocamento_grupo(lista_loc_keys, media_pacs_dia=8.0):
-    """
-    Calcula o deslocamento em minutos reais e converte proporcionalmente
-    ao tempo disponível por paciente no censo do dia.
-    """
     validas = [lk for lk in lista_loc_keys if lk[0] in (1, 2)]
     if not validas:
         return 0.0
@@ -545,7 +553,6 @@ def particionar_blocos_continuos_dp(
     peso_extra_global=0.0,
     qtd_extra_global=0,
 ):
-    """Particiona em blocos contínuos por leito, com deslocamento proporcional ao censo."""
     n = len(itens_livres)
     if n == 0:
         return [[] for _ in range(k)]
@@ -893,7 +900,7 @@ def extrair_dados_pdf(doc):
 
         pacientes.append({
             "origem": "PDF",
-            "etiqueta": "admissão hoje" if eh_novo else "",
+            "etiquetas": ["admissão hoje"] if eh_novo else [],
             "nome": nome,
             "atendimento": atendimento,
             "admissao": admissao,
@@ -946,13 +953,24 @@ def processar_divisao(
         nome_it = normalizar_texto(it["nome"])
         if (na_it and na_it in nas_existentes) or (nome_it in nomes_existentes):
             continue
-        itens_drive_filtrados.append(dict(it))
+
+        item_copia = dict(it)
+        item_copia["etiquetas"] = list(it.get("etiquetas", []))
+
+        # Convênio (equipe própria) internado hoje entra como admissão nova (peso 1.5 + rodízio de admissões)
+        if item_copia.get("origem") == "CONV" and item_copia.get("admissao") == data_doc:
+            item_copia["novo"] = True
+            item_copia["peso"] = PESO_ADMISSAO_NOVA
+            if "admissão hoje" not in item_copia["etiquetas"]:
+                item_copia["etiquetas"].append("admissão hoje")
+
+        itens_drive_filtrados.append(item_copia)
 
     itens_ic_extra = []
     for ic in interconsultas_manuais:
         itens_ic_extra.append({
             "origem": "IC",
-            "etiqueta": "interconsulta",
+            "etiquetas": ["interconsulta"],
             "nome": ic["nome"],
             "atendimento": ic["atendimento"],
             "admissao": "",
@@ -968,7 +986,7 @@ def processar_divisao(
     for adm in admissoes_manuais:
         itens_adm_extra.append({
             "origem": "ADM",
-            "etiqueta": "admissão hoje",
+            "etiquetas": ["admissão hoje"],
             "nome": adm["nome"],
             "atendimento": adm["atendimento"],
             "admissao": data_doc,
@@ -1070,14 +1088,14 @@ def processar_divisao(
     page.insert_text((442, y_cab + 10.2), "UI / Leito", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
     page.insert_text((537, y_cab + 10.2), "Nº", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
 
-    def desenhar_etiqueta_pill(x_pos, y_top, texto_pill, tipo_pill):
+    def desenhar_etiqueta_pill(x_pos, y_top, texto_pill):
         if not texto_pill:
-            return
-        if tipo_pill == "admissão hoje":
+            return 0.0
+        if texto_pill == "admissão hoje":
             fill_p = (0.93, 0.97, 0.92)
             border_p = (0.45, 0.68, 0.45)
             txt_p = (0.20, 0.45, 0.22)
-        elif tipo_pill == "convênio":
+        elif texto_pill == "convênio":
             fill_p = (0.92, 0.94, 0.99)
             border_p = (0.50, 0.60, 0.82)
             txt_p = (0.22, 0.32, 0.58)
@@ -1086,10 +1104,12 @@ def processar_divisao(
             border_p = (0.78, 0.64, 0.42)
             txt_p = (0.52, 0.36, 0.16)
 
-        w_txt = fitz.get_text_length(texto_pill, fontname="helv", fontsize=6.2)
-        pill_rect = fitz.Rect(x_pos, y_top + 2.3, x_pos + w_txt + 7.0, y_top + altura_linha - 2.3)
+        w_txt = fitz.get_text_length(texto_pill, fontname="helv", fontsize=6.0)
+        largura_pill = w_txt + 6.5
+        pill_rect = fitz.Rect(x_pos, y_top + 2.3, x_pos + largura_pill, y_top + altura_linha - 2.3)
         page.draw_rect(pill_rect, color=border_p, fill=fill_p, width=0.45)
-        page.insert_text((x_pos + 3.5, y_top + 9.2), texto_pill, fontsize=6.2, fontname="helv", color=txt_p)
+        page.insert_text((x_pos + 3.2, y_top + 9.2), texto_pill, fontsize=6.0, fontname="helv", color=txt_p)
+        return largura_pill
 
     y = y_inicio_tabela
 
@@ -1117,17 +1137,22 @@ def processar_divisao(
             page.draw_rect(row_rect, color=(0.80, 0.80, 0.80), fill=cor_fundo, width=0.25)
 
             y_txt = y + 9.8
-            nome_exib = p["nome"][:36]
+            etiquetas = p.get("etiquetas", [])
+            max_chars = 31 if len(etiquetas) > 1 else 36
+            nome_exib = p["nome"][:max_chars]
             if p.get("medico_fixo") is not None:
                 nome_exib += " *"
 
             page.insert_text((30, y_txt), nome_exib, fontsize=8.0, fontname="helv", color=(0.08, 0.08, 0.08))
 
-            etiqueta = p.get("etiqueta", "")
-            if etiqueta:
+            if etiquetas:
                 w_nome = fitz.get_text_length(nome_exib, fontname="helv", fontsize=8.0)
-                x_pill = min(30 + w_nome + 6.0, 250.0)
-                desenhar_etiqueta_pill(x_pill, y, etiqueta, etiqueta)
+                x_pill = min(30 + w_nome + 5.5, 225.0)
+                for et in etiquetas:
+                    if x_pill > 275.0:
+                        break
+                    larg_p = desenhar_etiqueta_pill(x_pill, y, et)
+                    x_pill += larg_p + 3.5
 
             page.insert_text((312, y_txt), (p.get("atendimento") or "")[:12], fontsize=7.8, fontname="helv", color=(0.20, 0.20, 0.20))
             page.insert_text((368, y_txt), p.get("admissao") or "", fontsize=7.8, fontname="helv", color=(0.20, 0.20, 0.20))
@@ -1168,7 +1193,7 @@ def processar_divisao(
         "Blocos seguidos de leito, tamanhos iguais. Cada um escolhe o seu número. "
         "Fonte: Tasy (relatório 1092, SUS), interconsultas e equipe própria (convênio) ativas,"
     )
-    nota_rodape_2 = "admissões do NIR de hoje. O número com Mirante não recebe admissões."
+    nota_rodape_2 = "admissões do NIR e convênio de hoje. O número com Mirante não recebe admissões."
     page.insert_text((24, y_rodape), nota_rodape, fontsize=6.6, fontname="helv", color=(0.45, 0.45, 0.45))
     page.insert_text((24, y_rodape + 8.5), nota_rodape_2, fontsize=6.6, fontname="helv", color=(0.45, 0.45, 0.45))
 
@@ -1185,8 +1210,8 @@ def processar_divisao(
         c_total = calcular_carga_total_medico(grupos_finais[i], media_pacs_dia=media_pacs_dia)
         c_desloc = calcular_custo_deslocamento_grupo([p["loc_key"] for p in grupos_finais[i]], media_pacs_dia=media_pacs_dia)
         qtd_adm = contar_admissoes_grupo(grupos_finais[i])
-        qtd_ic = sum(1 for p in grupos_finais[i] if p.get("etiqueta") == "interconsulta")
-        qtd_conv = sum(1 for p in grupos_finais[i] if p.get("etiqueta") == "convênio")
+        qtd_ic = sum(1 for p in grupos_finais[i] if "interconsulta" in p.get("etiquetas", []))
+        qtd_conv = sum(1 for p in grupos_finais[i] if "convênio" in p.get("etiquetas", []))
         tabela_cargas.append({
             "Número": f"Nº {i+1}",
             "Pacientes": contagem_total[i],
@@ -1220,14 +1245,15 @@ if usar_drive:
     if erro_drive:
         st.warning(f"Não foi possível ler a planilha automaticamente: {erro_drive}")
     else:
-        qtd_ic_drv = sum(1 for x in itens_drive if x["etiqueta"] == "interconsulta")
-        qtd_conv_drv = sum(1 for x in itens_drive if x["etiqueta"] == "convênio")
+        qtd_ic_drv = sum(1 for x in itens_drive if "interconsulta" in x.get("etiquetas", []))
+        qtd_conv_drv = sum(1 for x in itens_drive if "convênio" in x.get("etiquetas", []))
         with st.expander(
             f"📋 Planilha Drive sincronizada: {len(itens_drive)} ativos ({qtd_ic_drv} interconsultas, {qtd_conv_drv} convênio)",
             expanded=False,
         ):
             for idx, it in enumerate(itens_drive, start=1):
-                st.markdown(f"**{idx}.** `{it['leito']}` — {it['nome']} *({it['etiqueta']})*")
+                et_lbl = " + ".join(it.get("etiquetas", []))
+                st.markdown(f"**{idx}.** `{it['leito']}` — {it['nome']} *({et_lbl})*")
 
 peculiaridades_txt = st.text_area(
     "3. Peculiaridades / Fixos / Exclusões (mantém a ação nas linhas abaixo até novo comando)",
