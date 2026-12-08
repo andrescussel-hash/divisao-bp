@@ -53,7 +53,6 @@ def normalizar_texto(txt: str) -> str:
 
 
 def normalizar_data_ddmmaaaa(data_str: str) -> str:
-    """Padroniza datas como '6/12/2026' ou '06/12/26' para '06/12/2026'."""
     s = (data_str or "").strip()
     m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})$", s)
     if not m:
@@ -62,6 +61,60 @@ def normalizar_data_ddmmaaaa(data_str: str) -> str:
     if ano < 100:
         ano += 2000
     return f"{dia:02d}/{mes:02d}/{ano:04d}"
+
+
+def parse_data_dt(data_str: str):
+    s = normalizar_data_ddmmaaaa(data_str)
+    try:
+        return datetime.strptime(s, "%d/%m/%Y")
+    except Exception:
+        return None
+
+
+def deve_visitar_hoje_por_frequencia(freq_texto: str, dt_referencia: datetime):
+    """
+    Avalia o campo 'Frequencia de visitas' (ex.: 'segundas e quintas', 'apenas na segunda',
+    'pular fim de semana', 'dias uteis').
+    Retorna (deve_visitar: bool, motivo_pulo: str | None).
+    """
+    norm = normalizar_texto(freq_texto)
+    if not norm:
+        return True, None
+
+    weekday_hoje = dt_referencia.weekday()  # 0=Seg, 1=Ter, 2=Qua, 3=Qui, 4=Sex, 5=Sab, 6=Dom
+    nomes_dias = ["segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo"]
+
+    # 1. Regras explícitas de pular fim de semana / dias úteis
+    if re.search(r"\b(dias?\s+uteis|pular\s+(?:o\s+)?fim\s+de\s+semana|sem\s+fim\s+de\s+semana|seg\s*a\s*sex)\b", norm):
+        if weekday_hoje in (5, 6):
+            return False, f"frequência '{freq_texto.strip()}' (hoje é {nomes_dias[weekday_hoje]})"
+        return True, None
+
+    # 2. Detecção de dias da semana específicos citados na célula
+    mapa_dias = [
+        (0, r"\bseg(?:unda)?s?(?:-feira)?\b"),
+        (1, r"\bter(?:ca)?s?(?:-feira)?\b"),
+        (2, r"\bqua(?:rta)?s?(?:-feira)?\b"),
+        (3, r"\bqui(?:nta)?s?(?:-feira)?\b"),
+        (4, r"\bsex(?:ta)?s?(?:-feira)?\b"),
+        (5, r"\bsab(?:ado)?s?\b"),
+        (6, r"\bdom(?:ingo)?s?\b"),
+    ]
+
+    dias_encontrados = set()
+    for idx_dia, padrao in mapa_dias:
+        if re.search(padrao, norm):
+            dias_encontrados.add(idx_dia)
+
+    # Caso especial: "fim de semana" / "fds"
+    if re.search(r"\b(fim\s+de\s+semana|fds)\b", norm) and "pular" not in norm and "sem" not in norm:
+        dias_encontrados.update({5, 6})
+
+    if dias_encontrados:
+        if weekday_hoje not in dias_encontrados:
+            return False, f"frequência '{freq_texto.strip()}' (hoje é {nomes_dias[weekday_hoje]})"
+
+    return True, None
 
 
 def formatar_leito_exibicao(leito_raw: str) -> str:
@@ -156,7 +209,10 @@ def chave_localizacao(leito: str):
 
 @st.cache_data(ttl=45)
 def carregar_planilha_drive_csv():
-    """Lê a planilha 'Interconsultas Cardiologia BP' diretamente do Google Drive."""
+    """
+    Lê a planilha 'Interconsultas Cardiologia BP' diretamente do Google Drive.
+    Aplica deduplicação interna (por NA, PRT ou nome) mantendo a entrada mais recente.
+    """
     req = urllib.request.Request(SHEET_CSV_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=12) as resp:
         conteudo = resp.read().decode("utf-8-sig")
@@ -172,7 +228,7 @@ def carregar_planilha_drive_csv():
             break
 
     if idx_cab is None:
-        return [], "Cabeçalho (Leito, Nome, Ativo) não localizado na planilha."
+        return [], [], "Cabeçalho (Leito, Nome, Ativo) não localizado na planilha."
 
     headers = [normalizar_texto(h) for h in linhas[idx_cab]]
 
@@ -185,11 +241,13 @@ def carregar_planilha_drive_csv():
     i_leito = col_idx("leito")
     i_nome = col_idx("nome")
     i_na = col_idx("na")
+    i_prt = col_idx("prt")
+    i_freq = col_idx("frequencia de visitas")
     i_ativo = col_idx("ativo")
     i_tipo = col_idx("tipo")
     i_pedido = col_idx("data do pedido")
 
-    ativos_drive = []
+    brutos = []
     for row in linhas[idx_cab + 1 :]:
         if len(row) <= max(i_leito, i_nome, i_ativo):
             continue
@@ -203,6 +261,8 @@ def carregar_planilha_drive_csv():
             continue
 
         na_val = row[i_na].strip() if i_na >= 0 and len(row) > i_na else ""
+        prt_val = row[i_prt].strip() if i_prt >= 0 and len(row) > i_prt else ""
+        freq_val = row[i_freq].strip() if i_freq >= 0 and len(row) > i_freq else ""
         tipo_raw = row[i_tipo].strip() if i_tipo >= 0 and len(row) > i_tipo else ""
         data_ped = normalizar_data_ddmmaaaa(row[i_pedido]) if i_pedido >= 0 and len(row) > i_pedido else ""
 
@@ -215,11 +275,13 @@ def carregar_planilha_drive_csv():
             origem = "IC"
 
         leito_fmt = formatar_leito_exibicao(leito_raw)
-        ativos_drive.append({
+        brutos.append({
             "origem": origem,
             "etiquetas": etiquetas,
             "nome": nome,
             "atendimento": na_val,
+            "prt": prt_val,
+            "frequencia": freq_val,
             "admissao": data_ped,
             "leito": leito_fmt,
             "loc_key": chave_localizacao(leito_fmt),
@@ -229,7 +291,38 @@ def carregar_planilha_drive_csv():
             "excluido": False,
         })
 
-    return ativos_drive, None
+    # Deduplicação interna da planilha (varre de baixo para cima para manter a linha mais recente)
+    vistos_na = set()
+    vistos_prt = set()
+    vistos_nome = set()
+    ativos_dedup = []
+    duplicatas_removidas = []
+
+    for item in reversed(brutos):
+        na_k = item["atendimento"].strip()
+        prt_k = item["prt"].strip()
+        nome_k = normalizar_texto(item["nome"])
+
+        eh_dup = (
+            (na_k and na_k in vistos_na)
+            or (prt_k and prt_k in vistos_prt)
+            or (nome_k and nome_k in vistos_nome)
+        )
+        if eh_dup:
+            duplicatas_removidas.append(f"{item['nome']} ({item['leito']})")
+            continue
+
+        if na_k:
+            vistos_na.add(na_k)
+        if prt_k:
+            vistos_prt.add(prt_k)
+        if nome_k:
+            vistos_nome.add(nome_k)
+        ativos_dedup.append(item)
+
+    ativos_dedup.reverse()
+    duplicatas_removidas.reverse()
+    return ativos_dedup, duplicatas_removidas, None
 
 
 def interpretar_texto_livre_pacientes(linhas, prefixo_strip_regex=None, etiqueta_padrao="interconsulta"):
@@ -938,20 +1031,48 @@ def processar_divisao(
     num_medicos,
     peculiaridades,
     itens_drive,
+    dups_drive,
     interconsultas_manuais,
     admissoes_manuais,
 ):
     doc_orig = fitz.open(stream=pdf_bytes, filetype="pdf")
     pacientes_pdf, em_cc, data_doc, rodape_info, crm_info = extrair_dados_pdf(doc_orig)
+    dt_doc = parse_data_dt(data_doc) or datetime.now()
 
-    nas_existentes = {p["atendimento"].strip() for p in pacientes_pdf if p.get("atendimento")}
-    nomes_existentes = {normalizar_texto(p["nome"]) for p in pacientes_pdf}
+    todos_pdf_e_cc = pacientes_pdf + em_cc
+    nas_existentes = {p["atendimento"].strip() for p in todos_pdf_e_cc if p.get("atendimento")}
+    nomes_existentes = {normalizar_texto(p["nome"]) for p in todos_pdf_e_cc}
 
     itens_drive_filtrados = []
+    pulados_frequencia = []
+    duplicatas_pdf_drive = list(dups_drive)
+
     for it in itens_drive:
         na_it = (it.get("atendimento") or "").strip()
         nome_it = normalizar_texto(it["nome"])
-        if (na_it and na_it in nas_existentes) or (nome_it in nomes_existentes):
+        primeiro_nome_it = nome_it.split()[0] if nome_it else ""
+
+        mesmo_leito_e_primeiro_nome = any(
+            (it["leito"] == p["leito"])
+            and (primeiro_nome_it and normalizar_texto(p["nome"]).split()[0] == primeiro_nome_it)
+            for p in todos_pdf_e_cc
+        )
+
+        # 1. Evita duplicidade entre planilha e PDF (inclusive pacientes em CC ou com grafia levemente distinta no mesmo leito)
+        if (na_it and na_it in nas_existentes) or (nome_it in nomes_existentes) or mesmo_leito_e_primeiro_nome:
+            duplicatas_pdf_drive.append(f"{it['nome']} ({it['leito']}) — já consta no PDF")
+            continue
+
+        # 2. Ignora internação futura ainda não efetivada (ex.: interna amanhã)
+        dt_ped = parse_data_dt(it.get("admissao", ""))
+        if dt_ped and dt_ped.date() > dt_doc.date():
+            pulados_frequencia.append(f"{it['nome']} ({it['leito']}) — data futura ({it['admissao']})")
+            continue
+
+        # 3. Avalia regra do campo 'Frequencia de visitas' (ex.: 'segundas e quintas', 'pular fim de semana')
+        visitar_hoje, motivo_pulo = deve_visitar_hoje_por_frequencia(it.get("frequencia", ""), dt_doc)
+        if not visitar_hoje:
+            pulados_frequencia.append(f"{it['nome']} ({it['leito']}) — {motivo_pulo}")
             continue
 
         item_copia = dict(it)
@@ -1000,6 +1121,11 @@ def processar_divisao(
 
     todos_itens = pacientes_pdf + itens_drive_filtrados + itens_ic_extra + itens_adm_extra
     avisos_fixos, grupos_juntos = aplicar_peculiaridades_globais(todos_itens, peculiaridades, num_medicos)
+
+    if duplicatas_pdf_drive:
+        avisos_fixos.insert(0, f"Duplicatas removidas ({len(duplicatas_pdf_drive)}): {', '.join(duplicatas_pdf_drive)}")
+    if pulados_frequencia:
+        avisos_fixos.insert(0, f"Pulados hoje pela frequência de visitas ({len(pulados_frequencia)}): {', '.join(pulados_frequencia)}")
 
     ativos = [it for it in todos_itens if not it.get("excluido")]
     media_pacs_dia = len(ativos) / max(1, num_medicos)
@@ -1240,20 +1366,22 @@ with col_drv2:
         st.cache_data.clear()
 
 itens_drive = []
+dups_drive = []
 if usar_drive:
-    itens_drive, erro_drive = carregar_planilha_drive_csv()
+    itens_drive, dups_drive, erro_drive = carregar_planilha_drive_csv()
     if erro_drive:
         st.warning(f"Não foi possível ler a planilha automaticamente: {erro_drive}")
     else:
         qtd_ic_drv = sum(1 for x in itens_drive if "interconsulta" in x.get("etiquetas", []))
         qtd_conv_drv = sum(1 for x in itens_drive if "convênio" in x.get("etiquetas", []))
         with st.expander(
-            f"📋 Planilha Drive sincronizada: {len(itens_drive)} ativos ({qtd_ic_drv} interconsultas, {qtd_conv_drv} convênio)",
+            f"📋 Planilha Drive sincronizada: {len(itens_drive)} ativos únicos ({qtd_ic_drv} interconsultas, {qtd_conv_drv} convênio)",
             expanded=False,
         ):
             for idx, it in enumerate(itens_drive, start=1):
                 et_lbl = " + ".join(it.get("etiquetas", []))
-                st.markdown(f"**{idx}.** `{it['leito']}` — {it['nome']} *({et_lbl})*")
+                freq_lbl = f" · *Freq: {it['frequencia']}*" if it.get("frequencia") else ""
+                st.markdown(f"**{idx}.** `{it['leito']}` — {it['nome']} *({et_lbl})*{freq_lbl}")
 
 peculiaridades_txt = st.text_area(
     "3. Peculiaridades / Fixos / Exclusões (mantém a ação nas linhas abaixo até novo comando)",
@@ -1290,6 +1418,7 @@ if st.button("Gerar Divisão", type="primary", use_container_width=True):
             int(num_medicos),
             peculiaridades,
             itens_drive,
+            dups_drive,
             interconsultas_parsed,
             admissoes_parsed,
         )
