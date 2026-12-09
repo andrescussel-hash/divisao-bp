@@ -1103,4 +1103,378 @@ def processar_divisao(
             item_copia["novo"] = True
             item_copia["peso"] = PESO_ADMISSAO_NOVA
             if "admissão hoje" not in item_copia["etiquetas"]:
-                item_copia["
+                item_copia["etiquetas"].append("admissão hoje")
+
+        itens_drive_filtrados.append(item_copia)
+
+    base_ja_carregada = todos_pdf_e_cc + itens_drive_filtrados
+
+    itens_ic_extra = []
+    for ic in interconsultas_manuais:
+        if ja_existe_na_lista(ic, base_ja_carregada + itens_ic_extra):
+            duplicatas_removidas.append(f"{ic['nome']} (IC manual) — já consta na lista")
+            continue
+        itens_ic_extra.append({
+            "origem": "IC",
+            "etiquetas": ["interconsulta"],
+            "nome": ic["nome"],
+            "atendimento": ic["atendimento"],
+            "admissao": "",
+            "leito": ic["leito"],
+            "loc_key": ic["loc_key"],
+            "peso": PESO_INTERCONSULTA,
+            "novo": False,
+            "medico_fixo": None,
+            "excluido": False,
+        })
+
+    itens_adm_extra = []
+    for adm in admissoes_manuais:
+        if ja_existe_na_lista(adm, base_ja_carregada + itens_ic_extra + itens_adm_extra):
+            duplicatas_removidas.append(f"{adm['nome']} (Admissão manual) — já consta na lista")
+            continue
+        itens_adm_extra.append({
+            "origem": "ADM",
+            "etiquetas": ["admissão hoje"],
+            "nome": adm["nome"],
+            "atendimento": adm["atendimento"],
+            "admissao": data_doc,
+            "leito": adm["leito"],
+            "loc_key": adm["loc_key"],
+            "peso": PESO_ADMISSAO_NOVA,
+            "novo": True,
+            "medico_fixo": None,
+            "excluido": False,
+        })
+
+    todos_itens = pacientes_pdf + itens_drive_filtrados + itens_ic_extra + itens_adm_extra
+    avisos_fixos, grupos_juntos = aplicar_peculiaridades_globais(todos_itens, peculiaridades, num_medicos)
+
+    if duplicatas_removidas:
+        avisos_fixos.insert(0, f"Duplicatas removidas ({len(duplicatas_removidas)}): {', '.join(duplicatas_removidas)}")
+    if pulados_frequencia:
+        avisos_fixos.insert(0, f"Pulados hoje pela frequência de visitas ({len(pulados_frequencia)}): {', '.join(pulados_frequencia)}")
+
+    ativos = [it for it in todos_itens if not it.get("excluido")]
+    media_pacs_dia = len(ativos) / max(1, num_medicos)
+
+    fixos_por_medico = [[] for _ in range(num_medicos)]
+    base_continua_livre = []
+    admissoes_livres = []
+
+    for it in ativos:
+        if it["medico_fixo"] is not None:
+            idx = it["medico_fixo"] - 1
+            it["medico"] = it["medico_fixo"]
+            fixos_por_medico[idx].append(it)
+        elif it.get("novo"):
+            admissoes_livres.append(it)
+        else:
+            base_continua_livre.append(it)
+
+    base_continua_livre.sort(key=lambda x: (x["loc_key"], normalizar_texto(x["nome"])))
+
+    peso_adms = sum(a["peso"] for a in admissoes_livres)
+    qtd_adms = len(admissoes_livres)
+
+    grupos_livres = particionar_blocos_continuos_dp(
+        base_continua_livre,
+        fixos_por_medico,
+        num_medicos,
+        peso_extra_global=peso_adms,
+        qtd_extra_global=qtd_adms,
+    )
+
+    grupos_finais = [[] for _ in range(num_medicos)]
+    for idx_med in range(num_medicos):
+        for p in fixos_por_medico[idx_med]:
+            grupos_finais[idx_med].append(p)
+        for p in grupos_livres[idx_med]:
+            p["medico"] = idx_med + 1
+            grupos_finais[idx_med].append(p)
+
+    admissoes_livres.sort(key=lambda x: x["loc_key"])
+    for adm in admissoes_livres:
+        idx_med = escolher_medico_admissao(adm, grupos_finais, media_pacs_dia=media_pacs_dia)
+        adm["medico"] = idx_med + 1
+        grupos_finais[idx_med].append(adm)
+
+    resolver_grupos_juntos(grupos_juntos, grupos_finais, media_pacs_dia=media_pacs_dia)
+    rebalancear_fronteiras_finais(grupos_finais, media_pacs_dia=media_pacs_dia)
+
+    for idx_m in range(num_medicos):
+        grupos_finais[idx_m].sort(key=lambda x: (x["loc_key"], normalizar_texto(x["nome"])))
+        for p in grupos_finais[idx_m]:
+            p["medico"] = idx_m + 1
+
+    # --- Renderização visual unificada (v2.0) ---
+    largura = 595.0
+    altura_base = 842.0
+    altura_linha = 13.4
+    y_inicio_tabela = 84.0
+
+    total_linhas_render = len(em_cc) + sum(len(g) for g in grupos_finais)
+    altura_tabela = total_linhas_render * altura_linha
+    altura_necessaria = max(altura_base, y_inicio_tabela + altura_tabela + 54)
+
+    doc = fitz.open()
+    page = doc.new_page(width=largura, height=altura_necessaria)
+
+    page.draw_rect(fitz.Rect(16, 14, largura - 16, altura_necessaria - 14), color=(0.55, 0.55, 0.55), width=0.7)
+
+    titulo_str = "BP - Cardiologia · Divisão automática"
+    w_tit = fitz.get_text_length(titulo_str, fontname="hebo", fontsize=14.5)
+    page.insert_text(((largura - w_tit) / 2, 38), titulo_str, fontsize=14.5, fontname="hebo", color=(0.08, 0.08, 0.08))
+
+    sub_str = formatar_data_cabecalho(data_doc, num_medicos, sum(len(g) for g in grupos_finais))
+    w_sub = fitz.get_text_length(sub_str, fontname="helv", fontsize=8.8)
+    page.insert_text(((largura - w_sub) / 2, 52), sub_str, fontsize=8.8, fontname="helv", color=(0.35, 0.35, 0.35))
+
+    x_esq = 24.0
+    x_dir = largura - 24.0
+    x_col_med = 516.0
+    y_cab = 69.0
+
+    page.draw_rect(fitz.Rect(x_esq, y_cab, x_dir, y_cab + 14), color=(0.65, 0.65, 0.65), fill=(0.94, 0.94, 0.94), width=0.5)
+    page.insert_text((30, y_cab + 10.2), "Paciente", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((312, y_cab + 10.2), "Atendimento", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((368, y_cab + 10.2), "Admissão", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((442, y_cab + 10.2), "UI / Leito", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+    page.insert_text((537, y_cab + 10.2), "Nº", fontsize=8.0, fontname="hebo", color=(0.15, 0.15, 0.15))
+
+    def desenhar_etiqueta_pill(x_pos, y_top, texto_pill):
+        if not texto_pill:
+            return 0.0
+        if texto_pill == "admissão hoje":
+            fill_p = (0.93, 0.97, 0.92)
+            border_p = (0.45, 0.68, 0.45)
+            txt_p = (0.20, 0.45, 0.22)
+        elif texto_pill == "convênio":
+            fill_p = (0.92, 0.94, 0.99)
+            border_p = (0.50, 0.60, 0.82)
+            txt_p = (0.22, 0.32, 0.58)
+        else:
+            fill_p = (0.99, 0.96, 0.90)
+            border_p = (0.78, 0.64, 0.42)
+            txt_p = (0.52, 0.36, 0.16)
+
+        w_txt = fitz.get_text_length(texto_pill, fontname="helv", fontsize=6.0)
+        largura_pill = w_txt + 6.5
+        pill_rect = fitz.Rect(x_pos, y_top + 2.3, x_pos + largura_pill, y_top + altura_linha - 2.3)
+        page.draw_rect(pill_rect, color=border_p, fill=fill_p, width=0.45)
+        page.insert_text((x_pos + 3.2, y_top + 9.2), texto_pill, fontsize=6.0, fontname="helv", color=txt_p)
+        return largura_pill
+
+    y = y_inicio_tabela
+
+    for item_cc in em_cc:
+        row_rect = fitz.Rect(x_esq, y, x_dir, y + altura_linha)
+        page.draw_rect(row_rect, color=(0.82, 0.82, 0.82), fill=(0.93, 0.93, 0.93), width=0.3)
+        y_txt = y + 9.8
+        page.insert_text((30, y_txt), item_cc["nome"][:42], fontsize=8.0, fontname="helv", color=(0.45, 0.45, 0.45))
+        page.insert_text((312, y_txt), item_cc["atendimento"][:12], fontsize=7.8, fontname="helv", color=(0.45, 0.45, 0.45))
+        page.insert_text((368, y_txt), item_cc["admissao"], fontsize=7.8, fontname="helv", color=(0.45, 0.45, 0.45))
+        page.insert_text((442, y_txt), item_cc["leito"], fontsize=8.0, fontname="hebo", color=(0.45, 0.45, 0.45))
+        page.insert_text((536, y_txt), "CC", fontsize=8.0, fontname="hebo", color=(0.45, 0.45, 0.45))
+        y += altura_linha
+
+    for idx_m in range(num_medicos):
+        grupo = grupos_finais[idx_m]
+        if not grupo:
+            continue
+
+        y_bloco_ini = y
+        cor_fundo = CORES_MEDICOS[idx_m % len(CORES_MEDICOS)]
+
+        for p in grupo:
+            row_rect = fitz.Rect(x_esq, y, x_col_med, y + altura_linha)
+            page.draw_rect(row_rect, color=(0.80, 0.80, 0.80), fill=cor_fundo, width=0.25)
+
+            y_txt = y + 9.8
+            etiquetas = p.get("etiquetas", [])
+            max_chars = 31 if len(etiquetas) > 1 else 36
+            nome_exib = p["nome"][:max_chars]
+            if p.get("medico_fixo") is not None:
+                nome_exib += " *"
+
+            page.insert_text((30, y_txt), nome_exib, fontsize=8.0, fontname="helv", color=(0.08, 0.08, 0.08))
+
+            if etiquetas:
+                w_nome = fitz.get_text_length(nome_exib, fontname="helv", fontsize=8.0)
+                x_pill = min(30 + w_nome + 5.5, 225.0)
+                for et in etiquetas:
+                    if x_pill > 275.0:
+                        break
+                    larg_p = desenhar_etiqueta_pill(x_pill, y, et)
+                    x_pill += larg_p + 3.5
+
+            page.insert_text((312, y_txt), (p.get("atendimento") or "")[:12], fontsize=7.8, fontname="helv", color=(0.20, 0.20, 0.20))
+            page.insert_text((368, y_txt), p.get("admissao") or "", fontsize=7.8, fontname="helv", color=(0.20, 0.20, 0.20))
+            page.insert_text((442, y_txt), p.get("leito") or "", fontsize=8.0, fontname="hebo", color=(0.08, 0.08, 0.08))
+
+            y += altura_linha
+
+        y_bloco_fim = y
+        h_bloco = y_bloco_fim - y_bloco_ini
+        side_rect = fitz.Rect(x_col_med, y_bloco_ini, x_dir, y_bloco_fim)
+        page.draw_rect(side_rect, color=(0.65, 0.65, 0.65), fill=cor_fundo, width=0.5)
+        page.draw_line((x_esq, y_bloco_fim), (x_dir, y_bloco_fim), color=(0.60, 0.60, 0.60), width=0.6)
+
+        num_str = str(idx_m + 1)
+        pac_str = f"{len(grupo)} pac."
+        y_centro = y_bloco_ini + (h_bloco / 2)
+
+        w_num = fitz.get_text_length(num_str, fontname="hebo", fontsize=17.0)
+        w_pac = fitz.get_text_length(pac_str, fontname="helv", fontsize=7.2)
+
+        page.insert_text(
+            (x_col_med + (x_dir - x_col_med - w_num) / 2, y_centro + 2.0),
+            num_str,
+            fontsize=17.0,
+            fontname="hebo",
+            color=(0.14, 0.25, 0.45),
+        )
+        page.insert_text(
+            (x_col_med + (x_dir - x_col_med - w_pac) / 2, y_centro + 12.5),
+            pac_str,
+            fontsize=7.2,
+            fontname="helv",
+            color=(0.35, 0.40, 0.48),
+        )
+
+    y_rodape = altura_necessaria - 30
+    nota_rodape = (
+        "Blocos seguidos de leito, tamanhos iguais. Cada um escolhe o seu número. "
+        "Fonte: Tasy (relatório 1092, SUS), interconsultas e equipe própria (convênio) ativas,"
+    )
+    nota_rodape_2 = "admissões do NIR e convênio de hoje. O número com Mirante não recebe admissões."
+    page.insert_text((24, y_rodape), nota_rodape, fontsize=6.6, fontname="helv", color=(0.45, 0.45, 0.45))
+    page.insert_text((24, y_rodape + 8.5), nota_rodape_2, fontsize=6.6, fontname="helv", color=(0.45, 0.45, 0.45))
+
+    pdf_out = doc.tobytes()
+    png_out = page.get_pixmap(dpi=250).tobytes("png")
+
+    contagem_total = [len(g) for g in grupos_finais]
+    resumo_txt = "Total por número: " + " | ".join(
+        f"Nº {i+1}: {contagem_total[i]}" for i in range(num_medicos)
+    )
+
+    tabela_cargas = []
+    for i in range(num_medicos):
+        c_total = calcular_carga_total_medico(grupos_finais[i], media_pacs_dia=media_pacs_dia)
+        c_desloc = calcular_custo_deslocamento_grupo([p["loc_key"] for p in grupos_finais[i]], media_pacs_dia=media_pacs_dia)
+        qtd_adm = contar_admissoes_grupo(grupos_finais[i])
+        qtd_ic = sum(1 for p in grupos_finais[i] if "interconsulta" in p.get("etiquetas", []))
+        qtd_conv = sum(1 for p in grupos_finais[i] if "convênio" in p.get("etiquetas", []))
+        tabela_cargas.append({
+            "Número": f"Nº {i+1}",
+            "Pacientes": contagem_total[i],
+            "Admissões": qtd_adm,
+            "ICs": qtd_ic,
+            "Convênio": qtd_conv,
+            "Deslocamento": f"+{c_desloc:.2f}",
+            "Carga Total": round(c_total, 2),
+        })
+
+    return pdf_out, png_out, resumo_txt, tabela_cargas, avisos_fixos
+
+
+# --- Interface Web (Streamlit) ---
+st.title("🏥 Divisão de Internados - BP Cardiologia (v2.0)")
+st.caption("Bloco unificado por equipe com leitura automática de Interconsultas e Convênio do Google Drive.")
+
+arquivo_pdf = st.file_uploader("1. Envie o PDF da lista SUS (Tasy - relatório 1092)", type=["pdf"])
+num_medicos = st.number_input("2. Número de equipes/médicos hoje", min_value=2, max_value=12, value=5, step=1)
+
+col_drv1, col_drv2 = st.columns([3, 1])
+with col_drv1:
+    usar_drive = st.checkbox("Sincronizar automaticamente 'Interconsultas Cardiologia BP' (Ativo = Sim)", value=True)
+with col_drv2:
+    if st.button("🔄 Atualizar Drive", use_container_width=True):
+        st.cache_data.clear()
+
+itens_drive = []
+dups_drive = []
+if usar_drive:
+    itens_drive, dups_drive, erro_drive = carregar_planilha_drive_csv()
+    if erro_drive:
+        st.warning(f"Não foi possível ler a planilha automaticamente: {erro_drive}")
+    else:
+        qtd_ic_drv = sum(1 for x in itens_drive if "interconsulta" in x.get("etiquetas", []))
+        qtd_conv_drv = sum(1 for x in itens_drive if "convênio" in x.get("etiquetas", []))
+        with st.expander(
+            f"📋 Planilha Drive sincronizada: {len(itens_drive)} ativos únicos ({qtd_ic_drv} interconsultas, {qtd_conv_drv} convênio)",
+            expanded=False,
+        ):
+            for idx, it in enumerate(itens_drive, start=1):
+                et_lbl = " + ".join(it.get("etiquetas", []))
+                freq_lbl = f" · *Freq: {it['frequencia']}*" if it.get("frequencia") else ""
+                st.markdown(f"**{idx}.** `{it['leito']}` — {it['nome']} *({et_lbl})*{freq_lbl}")
+
+peculiaridades_txt = st.text_area(
+    "3. Peculiaridades / Fixos / Exclusões (mantém a ação nas linhas abaixo até novo comando)",
+    placeholder="Ex:\nExclua\n1700-01\tFulano de Tal\n\nM1\nMirante\n\nManter Ciclano e Beltrano com o mesmo médico",
+    height=105,
+)
+
+with st.expander("4. Entradas manuais extras que ainda não estão no PDF nem na planilha (opcional)"):
+    interconsultas_txt = st.text_area(
+        "Interconsultas extras",
+        placeholder="Ex: 3902-01 Maria da Silva",
+        height=70,
+    )
+    admissoes_txt = st.text_area(
+        "Admissões extras do NIR de hoje",
+        placeholder="Ex: 1320-01 João Souza",
+        height=70,
+    )
+
+linhas_ic_raw = [l.strip() for l in interconsultas_txt.splitlines() if l.strip()]
+interconsultas_parsed = interpretar_texto_livre_pacientes(linhas_ic_raw, prefixo_strip_regex=r"^\[IC\]\s*", etiqueta_padrao="interconsulta")
+
+linhas_adm_raw = [l.strip() for l in admissoes_txt.splitlines() if l.strip()]
+admissoes_parsed = interpretar_texto_livre_pacientes(linhas_adm_raw, prefixo_strip_regex=r"^\[ADM\]\s*", etiqueta_padrao="admissão hoje")
+
+if st.button("Gerar Divisão", type="primary", use_container_width=True):
+    if not arquivo_pdf:
+        st.error("Por favor, envie o arquivo PDF da lista primeiro.")
+    else:
+        peculiaridades = [l.strip() for l in peculiaridades_txt.splitlines() if l.strip()]
+
+        pdf_out, png_out, resumo_txt, tabela_cargas, avisos_fixos = processar_divisao(
+            arquivo_pdf.read(),
+            int(num_medicos),
+            peculiaridades,
+            itens_drive,
+            dups_drive,
+            interconsultas_parsed,
+            admissoes_parsed,
+        )
+
+        if avisos_fixos:
+            for av in avisos_fixos:
+                st.info(av)
+
+        st.success(resumo_txt)
+        st.image(png_out, caption="Lista Dividida - Pronta para compartilhar", use_container_width=True)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.download_button(
+                "📥 Baixar Imagem (PNG)",
+                data=png_out,
+                file_name="lista_dividida_v2.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+        with col2:
+            st.download_button(
+                "📄 Baixar PDF",
+                data=pdf_out,
+                file_name="lista_dividida_v2.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+
+        with st.expander("📊 Detalhamento de carga, etiquetas e deslocamento por número"):
+            st.table(tabela_cargas)
